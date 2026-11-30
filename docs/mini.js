@@ -14,6 +14,7 @@ var MINI = (function () {
   var cache = {list: null};
 
   function esc(s) { return A.esc(s); }
+  function isIOS() { var u = navigator.userAgent || ''; return /iPad|iPhone|iPod/.test(u) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); }
   function mmss(s) { s = Math.max(0, Math.floor(+s || 0)); var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ':' + (m < 10 ? '0' : '') : '') + m + ':' + (x < 10 ? '0' : '') + x; }
   function lsGet(k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } }
   function lsSet(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
@@ -104,6 +105,7 @@ var MINI = (function () {
         '<label class="check" style="border:0;padding:8px 0 0;align-items:flex-start"><input type="checkbox" id="mt-rule"> <span>I understand. This recording is for REDEFINE work.</span></label></div>') +
       '<label class="check" style="border:0;margin-top:10px;align-items:flex-start"><input type="checkbox" id="mt-ok"> <span><b>Everyone here knows this meeting is being recorded</b> and agrees. The recording is used only to write the minutes, the audio is deleted 30 days after the minutes are approved, and the minutes 90 days after the meeting.</span></label>' +
       '<p class="note">Only one person records each meeting. Keep this phone near the people talking, with the screen on. Say <b>"mini mini, …"</b> during the meeting to make sure something is noted.</p>' +
+      (isIOS() ? '<div class="panel note" style="margin:10px 0">📱 <b>iPhone:</b> Apple lets a web app like this one record only while the screen is on. mini mini keeps the screen on for you, so do not press the side button.<br><b>Long meeting, or you want to lock the phone?</b> Record with <b>Voice Memos</b> instead (it works locked, for hours), then tap <b>⬆ Upload a recording</b> after the meeting.</div>' : '') +
       '<div class="actions"><button class="btn red" id="mt-go" style="width:100%" disabled>● Start recording</button></div>', function (el, close) {
       bindPicker(el, 'mp');
       var ok = el.querySelector('#mt-ok'), rule = el.querySelector('#mt-rule'), go = el.querySelector('#mt-go');
@@ -138,6 +140,18 @@ var MINI = (function () {
   /* ---------- upload a recording made outside the app (iPhone Voice Memos records with the phone locked) ---------- */
   var UP_RATE = 16000, UP_PART_SECS = 240;   // long files are cut into 4-minute parts of plain 16 kHz sound (about 7.7 MB each)
   var UP_MAX_BYTES = 200 * 1024 * 1024, UP_WHOLE_BYTES = 8 * 1024 * 1024, UP_WHOLE_SECS = 890;
+  /* M4A recordings (iPhone Voice Memos, most phone recorders) are cut by m4a.js WITHOUT opening the sound: almost no memory,
+     the same quality, 5-minute parts of a few MB. That is what makes a 2 to 4 hour meeting safe to send from a phone. */
+  var UP_CUT_BYTES = 6 * 1024 * 1024, UP_CUT_HARD = 9 * 1024 * 1024, UP_M4A_MAX = 1024 * 1024 * 1024;
+  function isM4a(f) { return /mp4|m4a/.test(fileMime(f)); }
+  function maxBytes(f) { return isM4a(f) && window.M4A ? UP_M4A_MAX : UP_MAX_BYTES; }
+  function minutesLeft() { var l = cachedList(), u = l && l.usage; return u && u.capMin ? Math.max(0, u.capMin - u.usedMin) : null; }   // the team's AI minutes left today, as last seen
+  async function cutM4A(file) {   // -> {total, blobs} or null when this file is not one m4a.js is sure about
+    var idx, parts;
+    try { idx = await M4A.index(M4A.reader(file)); parts = M4A.plan(idx, {maxSecs: PART_SECS, maxBytes: UP_CUT_BYTES}); } catch (e) { return null; }
+    if (!parts.length || parts.some(function (p) { return p.bytes > UP_CUT_HARD; })) return null;
+    return {total: Math.round(idx.secs), count: parts.length, blobs: parts.map(function (p) { return {blob: M4A.blob(file, idx, p), mime: 'audio/mp4', secs: Math.max(1, Math.round(p.secs))}; })};
+  }
   function fileMime(f) {
     var t = String(f.type || '').toLowerCase().split(';')[0], x = (String(f.name || '').toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1] || '';
     if (/^audio\/(webm|mp4|ogg|mpeg|aac|x-m4a|m4a|wav|x-wav)$/.test(t)) return t;
@@ -181,7 +195,7 @@ var MINI = (function () {
     await loadNames();
     var me = preset && preset.people ? preset.people : A.st.me && A.st.me.id ? [{id: A.st.me.id, name: A.st.me.name}] : [];
     A.sheet('<h3>⬆ Upload a recording</h3>' +
-      '<p class="note">For a meeting recorded outside this app, for example with <b>Voice Memos</b> on an iPhone (it keeps recording while the phone is locked). In Voice Memos: tap the recording → <b>…</b> → <b>Save to Files</b>, then choose it here.</p>' +
+      '<p class="note">For a meeting recorded outside this app, for example with <b>Voice Memos</b> on an iPhone (it keeps recording while the phone is locked, for hours). In Voice Memos: tap the recording → <b>…</b> or <b>Share</b> → <b>Save to Files</b>, then choose it here.</p>' +
       '<label class="f">The recording</label><input type="file" id="up-file" accept="audio/*,.m4a,.mp3,.wav,.aac,.ogg,.webm">' +
       '<div class="note" id="up-info"></div>' +
       titleField(preset) +
@@ -189,18 +203,27 @@ var MINI = (function () {
       (A.isGM() ? '' : '<div class="mtwarn">⚠️ <b>Please do not use this tool for non-REDEFINE purposes</b>, or the recording fees will be charged to you.' +
         '<label class="check" style="border:0;padding:8px 0 0;align-items:flex-start"><input type="checkbox" id="mt-rule"> <span>I understand. This recording is for REDEFINE work.</span></label></div>') +
       '<label class="check" style="border:0;margin-top:10px;align-items:flex-start"><input type="checkbox" id="mt-ok"> <span><b>Everyone in this recording knew it was being recorded</b> and agreed. The recording is used only to write the minutes, the audio is deleted 30 days after the minutes are approved, and the minutes 90 days after the meeting.</span></label>' +
-      '<p class="note">Long recordings are large to send: use Wi-Fi and keep the app open until it says all parts are sent. Up to 4 hours.</p>' +
+      '<p class="note">Long meetings are fine, up to 4 hours: the recording is sent in 5-minute parts (a Voice Memos recording is about 30 MB per hour). Use Wi-Fi and keep the app open until it says the recording is saved.</p>' +
       '<div class="actions"><button class="btn red" id="mt-go" style="width:100%" disabled>⬆ Upload and write minutes</button></div>', function (el, close) {
       bindPicker(el, 'mp');
       var ok = el.querySelector('#mt-ok'), rule = el.querySelector('#mt-rule'), go = el.querySelector('#mt-go'), fi = el.querySelector('#up-file'), info = el.querySelector('#up-info'), ti = el.querySelector('#mt-title');
-      function check() { go.disabled = !fi.files[0] || !fileMime(fi.files[0]) || fi.files[0].size > UP_MAX_BYTES || !ok.checked || (rule && !rule.checked); }
+      function check() { go.disabled = !fi.files[0] || !fileMime(fi.files[0]) || fi.files[0].size > maxBytes(fi.files[0]) || !ok.checked || (rule && !rule.checked); }
       ok.onchange = check; if (rule) rule.onchange = check;
       fi.onchange = function () {
         var f = fi.files[0]; info.textContent = '';
         if (f) {
+          var mb = (f.size / 1048576).toFixed(1) + ' MB';
           if (!fileMime(f)) info.textContent = '⚠️ This is not a sound file mini mini can read. Use m4a, mp3, wav, aac, ogg or webm.';
-          else if (f.size > UP_MAX_BYTES) info.textContent = '⚠️ This file is too big (over 200 MB).';
-          else info.textContent = (f.size / 1048576).toFixed(1) + ' MB';
+          else if (f.size > maxBytes(f)) info.textContent = '⚠️ This file is too big (' + mb + '). ' + (isM4a(f) ? 'The limit is 1 GB.' : 'For this kind of file the limit is 200 MB: save it as M4A, or upload it from a computer.');
+          else {
+            info.textContent = mb;
+            fileSecs(f).then(function (s) {   // show how long it is, so the person sees it is the right recording
+              if (fi.files[0] !== f || !s) return;
+              var left = minutesLeft();
+              info.textContent = '⏱ ' + mmss(s) + ' · ' + mb + (s > MAX_SECS + 600 ? ' · ⚠️ longer than 4 hours: cut it into shorter recordings first' : s > UP_WHOLE_SECS ? ' · sent in about ' + Math.ceil(s / PART_SECS) + ' parts' : '') +
+                (left != null && s / 60 > left + 1 ? ' · ⚠️ only ' + left + ' AI minutes left for the team today' : '');
+            });
+          }
         }
         check();
       };
@@ -219,12 +242,16 @@ var MINI = (function () {
     function say(t) { var e = document.getElementById('up-msg'); if (e) e.textContent = t; }
     try {
       upScreen('Reading the recording…');
-      var mime = fileMime(file), secs = await fileSecs(file), blobs = [], total = 0;
+      var mime = fileMime(file), secs = await fileSecs(file), blobs = [], total = 0, cut = null;
       if (secs > MAX_SECS + 600) { A.toast('This recording is longer than 4 hours. Cut it into shorter recordings first.', true); open(); return; }
       if (file.size <= UP_WHOLE_BYTES && secs && secs <= UP_WHOLE_SECS) {   // short and small: send it as it is
         blobs.push({blob: file, mime: mime, secs: Math.round(secs)}); total = Math.round(secs);
+      } else if (isM4a(file) && window.M4A && (cut = await cutM4A(file))) {   // long M4A: cut without opening the sound
+        if (cut.total > MAX_SECS + 600 || cut.count >= 200) { A.toast('This recording is longer than 4 hours. Cut it into shorter recordings first.', true); open(); return; }
+        blobs = cut.blobs; total = cut.total;
       } else {
         var ab;
+        if (file.size > UP_MAX_BYTES) { A.toast('This recording is too big for this phone to open. Save it as M4A (the usual phone recorder format), or upload it from a computer.', true); open(); return; }
         try { ab = await decodeFile(await file.arrayBuffer()); }
         catch (e) { A.toast('This phone could not open the recording. Try a shorter recording, or upload it from a computer.', true); open(); return; }
         total = Math.floor(ab.duration);
@@ -239,13 +266,21 @@ var MINI = (function () {
         }
         ab = null;
       }
+      // a long recording can need more than the team's AI minutes left for today: say so before sending, not after
+      var left = minutesLeft();
+      if (left != null && total / 60 > left + 1) {
+        var goOn = await A.confirmBox('Not enough AI minutes left today', 'This recording is <b>' + mmss(total) + '</b> long, but the team has only <b>' + left + ' AI minutes</b> left today. Only about the first ' + left + ' minutes would be written into minutes.<br><br>Better: upload it tomorrow, or ask the GM to raise the daily limit.', 'Upload anyway');
+        if (!goOn) { open(); return; }
+      }
       say('Starting…');
       var r;
       try { r = await A.api('mtStart', body); } catch (e) { A.showErr(e); open(); return; }
       var id = r.meeting.id, made = [];
       for (var i = 0; i < blobs.length; i++) {
+        if (blobs.length > 3) say('Saving part ' + (i + 1) + ' of ' + blobs.length + ' on this phone…');
         await putPart({k: id + '-' + i, id: id, n: i, mime: blobs[i].mime, secs: blobs[i].secs, marks: [], blob: blobs[i].blob, ready: true, at: Date.now()});
         made.push(i);
+        if (i === 0) pump();   // start sending while the rest is being saved
       }
       lsSet(LS_REC, {id: id, title: r.meeting.title, n: blobs.length, secs: total, stopped: true, made: made});
       pump();
@@ -277,11 +312,12 @@ var MINI = (function () {
     function save(ready) {
       if (!chunks.length) return Promise.resolve();
       mime = (mr.mimeType || mime).split(';')[0];
-      return putPart({k: id + '-' + n, id: id, n: n, mime: mime, secs: Math.min(Math.round((last - started) / 1000), 900), marks: marks.slice(), blob: new Blob(chunks, {type: mime}), ready: ready, at: Date.now()});
+      return putPart({k: id + '-' + n, id: id, n: n, mime: mime, secs: Math.max(0, Math.min(Math.round((last - started - (mr.frozen || 0)) / 1000), 900)), marks: marks.slice(), blob: new Blob(chunks, {type: mime}), ready: ready, at: Date.now()});
     }
     mr.ondataavailable = function (e) {
       if (!e.data || !e.data.size || mr.dropIt) return;   // dropIt: the phone cut the microphone before this part got any sound
-      chunks.push(e.data); last = Date.now(); if (REC && REC.mr === mr) REC.lastData = last;
+      chunks.push(e.data); last = Date.now();
+      if (REC && REC.mr === mr) { REC.gapMax = Math.max(REC.gapMax || 0, last - REC.lastData); REC.lastData = last; }   // gapMax: the longest wait between two pieces of sound
       var r = lsGet(LS_REC); if (r && r.id === id && (r.made || []).indexOf(n) < 0) { r.made = (r.made || []).concat([n]); lsSet(LS_REC, r); }
       if (mr.state === 'recording') save(false);
     };
@@ -354,19 +390,48 @@ var MINI = (function () {
     }
     if (!REC || !REC.paused) return;
     var lost = Math.round((Date.now() - REC.paused) / 1000);
+    if (lost >= 3) { REC.lost = (REC.lost || 0) + lost; REC.kept = 0; }
     REC.paused = 0; newPart(); wakeOn(); recScreen();
     if (lost >= 3) A.toast('▶ Recording again. ' + mmss(lost) + ' was not recorded: the phone had stopped the microphone.', true);
+  }
+  // what happened while the phone was locked or the app was away, kept on the recording screen so it is not missed
+  function awayHtml() {
+    if (!REC) return '';
+    return (REC.lost ? '<div style="color:var(--red);margin-top:6px">⚠️ ' + mmss(REC.lost) + ' not recorded so far: the phone stopped the microphone (screen off, a call, or another app).</div>' : '') +
+      (REC.kept ? '<div style="margin-top:6px">✅ Recording carried on while the phone was locked or the app was away (' + mmss(REC.kept) + ').</div>' : '');
   }
   /* Screen locked or app left: the recording is NOT stopped. Everything so far is closed as a complete file, and a new part carries on.
      Phones that allow recording in the background (most Android phones) keep going. An iPhone cuts the microphone itself;
      that shows as a dead or silent microphone, and the recording then pauses and carries on when the app is back. */
   function onVis() {
     if (!REC) return;
-    if (document.visibilityState !== 'visible') { if (!REC.paused) { if (micLive() && !stalled()) rollPart(); else pauseRec('mic'); } return; }
+    if (document.visibilityState !== 'visible') {
+      if (!REC.paused) { if (micLive() && !stalled()) rollPart(); else pauseRec('mic'); }
+      REC.hidAt = Date.now(); REC.gapMax = 0; REC.gapsAtHide = REC.gaps || 0;
+      return;
+    }
     wakeOn(); REC.visAt = Date.now();
+    var away = REC.hidAt ? Math.round((Date.now() - REC.hidAt) / 1000) : 0, gapsBefore = REC.gapsAtHide || 0;
+    REC.hidAt = 0;
     if (REC.paused) { resumeRec(); return; }
-    // back in the app: give the recorder a moment to hand over what it has, then check that sound really kept arriving
-    setTimeout(function () { if (REC && !REC.paused && document.visibilityState === 'visible' && (!micLive() || stalled())) pauseRec('mic'); }, 2500);
+    // back in the app: give the recorder a moment to hand over what it has, then check that sound really kept arriving the whole time
+    setTimeout(function () {
+      if (!REC || REC.paused || document.visibilityState !== 'visible') return;
+      if (!micLive() || stalled()) { pauseRec('mic'); return; }
+      if ((REC.gaps || 0) !== gapsBefore) return;   // it was paused and picked up again meanwhile: the person has already been told
+      var gap = Math.round(Math.max(REC.gapMax || 0, Date.now() - REC.lastData) / 1000);
+      if (gap * 1000 > STALL_MS) {
+        // the phone froze the app for a while: the sound in between is missing, so say so and carry on in a clean new part
+        REC.lost = (REC.lost || 0) + gap; REC.kept = 0; REC.gaps = (REC.gaps || 0) + 1;
+        if (REC.mr) REC.mr.frozen = gap * 1000;
+        rollPart(); REC.before = Math.max(0, REC.before - gap); updRec({secs: REC.before});
+        recScreen();
+        A.toast('⚠️ The phone paused the recording while the screen was off: about ' + mmss(gap) + ' is missing.', true);
+      } else if (away >= 20) {
+        REC.kept = away; recScreen();
+        A.toast('✅ Recording carried on while the phone was locked or the app was away (' + mmss(away) + ').');
+      }
+    }, 2500);
   }
   function onLeave(e) { if (REC) { e.preventDefault(); e.returnValue = ''; } }
   function mark() { if (!REC || REC.paused) return; REC.marks.push(Math.floor((Date.now() - REC.partStart) / 1000)); A.toast('📌 Marked at ' + mmss(elapsed())); paintRec(); }
@@ -376,11 +441,11 @@ var MINI = (function () {
     var paused = !!REC.paused;
     document.getElementById('app').innerHTML = A.topBar(paused ? 'Paused' : 'Recording', 'mini mini', '', '') +
       '<div class="wrap"><div class="recbox' + (paused ? ' paused' : '') + '"><div class="recdot"></div><div class="rectime" id="rec-time">0:00</div><div class="rectitle">' + esc(REC.title) + '</div>' +
-      '<div class="note" id="rec-sent"></div></div>' +
+      '<div class="note" id="rec-sent"></div><div class="note" id="rec-away">' + awayHtml() + '</div></div>' +
       (paused ? '<div class="mtwarn" style="margin-top:14px">⏸ <b>Recording paused.</b> The phone stopped the microphone (screen locked, a call, or another app). Everything before this is kept.</div>' +
         '<div class="btn-row" style="margin-top:14px"><button class="btn gold" id="rec-go" style="min-height:64px;font-size:18px">▶ Continue recording</button><button class="btn red" id="rec-stop" style="min-height:64px;font-size:18px">■ Stop</button></div>'
       : '<div class="btn-row" style="margin-top:14px"><button class="btn ghost" id="rec-mark" style="min-height:64px;font-size:18px">📌 Mark this</button><button class="btn red" id="rec-stop" style="min-height:64px;font-size:18px">■ Stop</button></div>') +
-      '<div class="panel note" style="margin-top:14px">mini mini keeps the screen on. If the screen locks: most <b>Android</b> phones keep recording. An <b>iPhone</b> stops its microphone while locked, so unlock it and recording carries on by itself; the locked time is not recorded. Want the phone locked for the whole meeting? Record with the phone\'s own recorder (iPhone: Voice Memos), then use <b>⬆ Upload a recording</b>.<br>Recording stops by itself at 4 hours. Say <b>"mini mini, …"</b> or tap <b>📌 Mark this</b> when something must go into the minutes.</div></div>';
+      '<div class="panel note" style="margin-top:14px">mini mini keeps the screen on. If the screen locks: most <b>Android</b> phones keep recording. An <b>iPhone</b> stops its microphone while locked (Apple\'s rule for web apps), so unlock it and recording carries on by itself; the locked time is not recorded. <b>Long meeting on an iPhone, or you want the phone locked?</b> Record with <b>Voice Memos</b>, then use <b>⬆ Upload a recording</b> after the meeting.<br>Recording stops by itself at 4 hours. Say <b>"mini mini, …"</b> or tap <b>📌 Mark this</b> when something must go into the minutes.</div></div>';
     var mk = document.getElementById('rec-mark'); if (mk) mk.onclick = mark;
     var gb = document.getElementById('rec-go'); if (gb) gb.onclick = function () { resumeRec(true); };
     document.getElementById('rec-stop').onclick = async function () { if (await A.confirmBox('Stop recording?', 'mini mini then writes the minutes. You can\'t add more to this recording afterwards.', 'Stop and write minutes')) stopRec(false); };

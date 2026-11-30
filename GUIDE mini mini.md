@@ -10,12 +10,34 @@
 
 ## During the meeting
 - Put the phone in the middle of the table and **keep the screen on, with the app open**. If the screen locks, most Android phones keep recording. An iPhone stops its microphone while locked: unlock it and recording carries on by itself, but the locked time is not recorded.
-- **Want the phone locked for the whole meeting (iPhone)?** Record in **Voice Memos** instead. After the meeting: tap the recording → **…** → **Save to Files**. Then in the app: **Meetings → ⬆ Upload a recording**, choose the file, tick the boxes, **Upload and write minutes**. Use Wi-Fi for long recordings and keep the app open until all parts are sent. Up to 4 hours; if the phone cannot open a very long file, upload it from a computer.
+- After the phone was locked or the app was away, the recording screen tells you what happened: **✅ Recording carried on** or **⚠️ … not recorded**.
+- **Long meeting, or you want to lock the phone?** See "Long meetings" below.
 - Say **"mini mini, …"** when something must be noted, for example *"mini mini，记下来：Yi Ting 星期五前交 10 个 prospect"*. You can also tap **📌 Mark this**.
 - Say the next meeting date out loud, for example *"下次开会下个星期一晚上八点"*. mini mini picks it up.
 - Recording can run up to 4 hours. Every 5 minutes, the part recorded so far is sent to the server.
   - If the internet drops, the parts wait on the phone and send themselves later.
   - If the app closes, it asks to carry on when you open it again.
+
+## Long meetings (1 to 4 hours), or a phone you want to lock
+An iPhone lets a web app like this one record **only while the screen is on**. This is Apple's rule; the app cannot change it. So pick one of these:
+
+| Phone | Best way for a long meeting |
+| --- | --- |
+| **iPhone** | Record with **Voice Memos** (it keeps recording while locked, for hours). After the meeting, upload it into the app (steps below). |
+| **iPhone, recording inside the app** | Plug in the charger and leave the app on screen; it keeps the screen on by itself. Nobody presses the side button. To make the side button unable to lock the phone, use **Guided Access** (Settings → Accessibility → Guided Access, then switch the Side Button off in its options). Not tested with this app yet. |
+| **Android** | Record inside the app. Most Android phones keep recording with the screen off; check the ✅ or ⚠️ line on the recording screen the first time. |
+
+**Voice Memos → the app (iPhone):**
+1. Before the meeting: open **Voice Memos**, tap the red button, lock the phone if you like.
+2. After the meeting: stop, tap the recording → **…** (or **Share**) → **Save to Files**.
+3. In the app: **Meetings → ⬆ Upload a recording**, choose the file. The app shows its length, for example *⏱ 2:15:40 · 68 MB · sent in about 28 parts*.
+4. Type the meeting name, tick who was there, tick the boxes, tap **Upload and write minutes**.
+5. Stay in the app on Wi-Fi until it says **✅ The recording is saved**. After that you can leave; the minutes are written on the server.
+
+Good to know:
+- A Voice Memos recording is about 30 MB per hour. The app cuts it into 5-minute parts on the phone without changing the sound, so a 3-hour recording works on a phone.
+- The team has a daily limit of AI minutes (shown on the Meetings screen). A 3-hour meeting uses 180 of them. If a recording is longer than what is left today, the app warns you before sending: upload it the next day, or the GM raises the limit.
+- Up to 4 hours per recording. Longer than that: stop and start a new recording at a break.
 
 ## After the meeting
 1. Tap **■ Stop**. mini mini writes the minutes, which takes about 1 minute for every 10 minutes recorded. You can close the app while it works.
