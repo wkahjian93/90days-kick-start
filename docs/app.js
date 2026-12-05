@@ -102,12 +102,85 @@
     s.innerHTML = '<div class="sheet" role="dialog" aria-modal="true"><button class="close" aria-label="Close">×</button>' + html + '</div>';
     document.body.appendChild(s);
     document.body.style.overflow = 'hidden';
-    function close() { s.remove(); if (!document.querySelector('.scrim')) document.body.style.overflow = ''; }
+    function close() { if (s.parentNode) sheetGhost(s); s.remove(); if (!document.querySelector('.scrim')) document.body.style.overflow = ''; }
+    s.closeSheet = close;
     s.querySelector('.close').onclick = close;
     s.addEventListener('click', function (e) { if (e.target === s) close(); });
     if (onMount) onMount(s.querySelector('.sheet'), close);
     return close;
   }
+  /* ---------- iPhone feel: a closing sheet slides down on its own layer (a copy without ids), so the real one is gone at once
+     and code that closes one box and opens the next straight away keeps working ---------- */
+  function reducedMotion() { return !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches); }
+  function sheetGhost(s) {
+    var sh = s.querySelector('.sheet'); if (!sh || reducedMotion()) return;
+    var g = document.createElement('div'), cs = sh.cloneNode(true), cur = sh.style.transform, top = sh.scrollTop;
+    g.className = 'modal-ghost'; g.setAttribute('aria-hidden', 'true');
+    cs.querySelectorAll('[id],[name]').forEach(function (n) { n.removeAttribute('id'); n.removeAttribute('name'); });
+    cs.querySelectorAll('audio,video,iframe').forEach(function (n) { n.remove(); });
+    cs.classList.remove('dragging', 'snap'); cs.style.transform = '';
+    if (s.style.backgroundColor) g.style.backgroundColor = s.style.backgroundColor;
+    g.appendChild(cs); document.body.appendChild(g); cs.scrollTop = top;
+    if (cur) { cs.style.animation = 'none'; cs.style.transform = cur; void cs.offsetWidth; cs.style.transition = 'transform .3s cubic-bezier(.32,.72,0,1)'; cs.style.transform = 'translate3d(0,105%,0)'; }
+    setTimeout(function () { g.remove(); }, 360);
+  }
+  /* swipe a sheet down to close it (phone width, only from the top of the sheet; once something is typed it stretches but won't close) */
+  var SW = null;
+  document.addEventListener('touchstart', function (ev) {
+    SW = null;
+    var sh = ev.target.closest && ev.target.closest('.scrim > .sheet'); if (!sh || ev.touches.length > 1 || innerWidth >= 700) return;
+    var all = document.querySelectorAll('.scrim'); if (sh.parentNode !== all[all.length - 1]) return;
+    if (ev.target.closest('input, textarea, select, .board, .tablewrap, [data-noswipe]') || sh.scrollTop > 0) return;
+    SW = {sh: sh, y: ev.touches[0].clientY, x: ev.touches[0].clientX, t: Date.now(), dy: 0, on: false};
+  }, {passive: true});
+  document.addEventListener('touchmove', function (ev) {
+    if (!SW) return;
+    var dy = ev.touches[0].clientY - SW.y, dx = ev.touches[0].clientX - SW.x;
+    if (!SW.on) {
+      if (Math.abs(dy) < 6 && Math.abs(dx) < 6) return;
+      if (dy <= 0 || Math.abs(dx) > Math.abs(dy) || SW.sh.scrollTop > 0) { SW = null; return; }
+      SW.on = true; SW.sh.classList.remove('snap'); SW.sh.classList.add('dragging');
+    }
+    if (ev.cancelable) ev.preventDefault();
+    SW.dy = Math.max(0, dy); if (SW.sh.classList.contains('dirty')) SW.dy = Math.pow(SW.dy, .75);
+    SW.sh.style.transform = 'translate3d(0,' + SW.dy + 'px,0)';
+    SW.sh.parentNode.style.backgroundColor = 'rgba(11,12,16,' + (.46 * Math.max(.15, 1 - SW.dy / (SW.sh.offsetHeight || 600))).toFixed(3) + ')';
+  }, {passive: false});
+  function sheetSwipeEnd() {
+    if (!SW) return; var w = SW; SW = null; if (!w.on) return;
+    var v = w.dy / Math.max(1, Date.now() - w.t), sh = w.sh, scr = sh.parentNode;
+    sh.classList.remove('dragging');
+    if (!sh.classList.contains('dirty') && scr && scr.closeSheet && (w.dy > Math.min(140, sh.offsetHeight * .3) || (v > .5 && w.dy > 30))) return scr.closeSheet();
+    if (scr) scr.style.backgroundColor = '';
+    sh.classList.add('snap'); sh.style.transform = '';
+    setTimeout(function () { sh.classList.remove('snap'); }, 460);
+  }
+  document.addEventListener('touchend', sheetSwipeEnd); document.addEventListener('touchcancel', sheetSwipeEnd);
+  document.addEventListener('input', function (ev) { var sh = ev.target.closest && ev.target.closest('.scrim > .sheet'); if (sh && /INPUT|TEXTAREA/.test(ev.target.tagName) && ev.target.type !== 'checkbox' && ev.target.type !== 'radio') sh.classList.add('dirty'); });
+  document.addEventListener('touchstart', function () {}, {passive: true});   // lets iPhone show :active (the press-down look)
+  /* screens slide like iPhone: push in from the right, back to the left, fade between sibling views (View Transitions; else instant) */
+  function motion(kind, fn) {
+    if (!document.startViewTransition || reducedMotion() || document.hidden) return fn();
+    var de = document.documentElement; de.dataset.nav = kind;
+    try {
+      var vt = document.startViewTransition(function () { fn(); });
+      vt.ready.catch(function () {}); vt.updateCallbackDone.catch(function () {});
+      vt.finished.then(function () { if (de.dataset.nav === kind) delete de.dataset.nav; }, function () { delete de.dataset.nav; });
+    } catch (e) { delete de.dataset.nav; fn(); }
+  }
+  /* the gold pill of the My 90 Days / My recruits switch slides to the chosen side */
+  var PILL = null;
+  function switchPill() {
+    var bar = $app.querySelector('.switchbar'), on = bar && bar.querySelector('button.on');
+    if (!on || !on.offsetWidth) return;
+    var pill = document.createElement('i'), box = {x: on.offsetLeft, y: on.offsetTop, w: on.offsetWidth, h: on.offsetHeight};
+    pill.className = 'sw-pill'; bar.insertBefore(pill, bar.firstChild); bar.classList.add('pilled');
+    var place = function (b, anim) { pill.style.transition = anim ? '' : 'none'; pill.style.width = b.w + 'px'; pill.style.height = b.h + 'px'; pill.style.transform = 'translate3d(' + b.x + 'px,' + b.y + 'px,0)'; };
+    if (PILL && PILL.x !== box.x && PILL.w && !reducedMotion()) { place(PILL, false); void pill.offsetWidth; place(box, true); } else place(box, false);
+    PILL = box;
+  }
+  window.addEventListener('resize', function () { PILL = null; });
+
   function confirmBox(title, text, ok, danger, typeToConfirm) {
     return new Promise(function (resolve) {
       var done = false;
@@ -381,8 +454,8 @@
   }
   async function loadTeam() { var r = await api('team'); st.me = r.me; st.teamSize = r.agents.length; st.data = r; }
   // an agent switching between their own board and their recruits
-  async function goMyTeam() { st.view = 'team'; try { await loadTeam(); } catch (e) { showErr(e); st.view = 'mine'; return; } goTeam(); }
-  async function goMine() { st.view = 'mine'; try { await loadMine(); } catch (e) { showErr(e); return; } goAgent(st.me.id); }
+  async function goMyTeam() { st.view = 'team'; try { await loadTeam(); } catch (e) { showErr(e); st.view = 'mine'; return; } motion('fade', goTeam); }
+  async function goMine() { st.view = 'mine'; try { await loadMine(); } catch (e) { showErr(e); return; } motion('fade', function () { goAgent(st.me.id); }); }
   async function refresh() {
     var keepAppts = pendingSaves ? st.data && st.data.appts : null;   // an appointment still saving: keep what is on screen
     try { if (isGM()) await loadBoard(); else if (st.view === 'team') await loadTeam(); else await loadMine(); }
@@ -453,7 +526,7 @@
       }).join('') + '</div>' : '') +
       '</div>';
 
-    $app.querySelectorAll('.acard').forEach(function (c) { c.onclick = function () { goAgent(c.dataset.id); }; });
+    $app.querySelectorAll('.acard').forEach(function (c) { c.onclick = function () { motion('push', function () { goAgent(c.dataset.id); }); }; });
     $app.querySelectorAll('[data-grad]').forEach(function (b) { b.onclick = function (e) { e.stopPropagation(); gradSheet(b.dataset.grad); }; });
     var fin = $app.querySelector('details.finished'); if (fin) fin.ontoggle = function () { st.openFinished = fin.open; };
     $app.querySelectorAll('.alert[data-a]').forEach(function (c) { c.onclick = function () { alertClick(c.dataset.a, c.dataset.i, c.dataset.w, c.dataset.t); }; });
@@ -465,6 +538,7 @@
     var tm = document.getElementById('tomine'); if (tm) tm.onclick = goMine;
     bindPinAndJoin();
     MINI.bindHome();
+    switchPill();
   }
 
   var ALERT_TAG = {graduate: 'Graduation', arrange: 'Arrange training', booked: 'Training booked', review: 'Review', overdue: 'Overdue', redo: 'Redo', soon: 'Due soon', nostart: 'Fix data'};
@@ -513,7 +587,7 @@
       el.querySelectorAll('[data-m]').forEach(function (b) {
         b.onclick = function () {
           close();
-          ({refresh: refresh, meet: MINI.open, remind: reminders, history: goHistory, cal: calSheet, settings: settings, syllabus: syllabusEditor, out: signOut})[b.dataset.m]();
+          ({refresh: refresh, meet: function () { motion('push', MINI.open); }, remind: reminders, history: function () { motion('push', goHistory); }, cal: calSheet, settings: settings, syllabus: syllabusEditor, out: signOut})[b.dataset.m]();
         };
       });
     });
@@ -558,12 +632,12 @@
     }
     $app.innerHTML = html;
 
-    var back = document.getElementById('back'); if (back) back.onclick = goTeam;
+    var back = document.getElementById('back'); if (back) back.onclick = function () { motion('back', goTeam); };
     document.getElementById('menu').onclick = isGM() ? leaderMenu : agentMenu;
     var tt = document.getElementById('toteam'); if (tt) tt.onclick = goMyTeam;
     bindPinAndJoin();
     $app.querySelectorAll('#tabs [data-t]').forEach(function (b) {
-      b.onclick = function () { if (b.dataset.t === 'edit') { editAgent(a.id); return; } st.tab = b.dataset.t; goAgent(a.id); };
+      b.onclick = function () { if (b.dataset.t === 'edit') { editAgent(a.id); return; } var go = function () { st.tab = b.dataset.t; goAgent(a.id); }; if (st.tab === b.dataset.t) go(); else motion('fade', go); };
     });
     $app.querySelectorAll('#tabs [data-w]').forEach(function (b) { b.onclick = function () { scrollToWeek(+b.dataset.w); }; });
     $app.querySelectorAll('.card').forEach(function (c) { c.onclick = function () { openItem(a.id, c.dataset.id); }; });
@@ -573,6 +647,7 @@
     $app.querySelectorAll('.alert[data-a]').forEach(function (c) { c.onclick = function () { alertClick(c.dataset.a, c.dataset.i, c.dataset.w); }; });
     if (st.tab === 'activity') bindActivity(a);
     if (!leader) MINI.bindHome();
+    switchPill();
     if (st.tab === 'board') {
       if (prevScroll != null) document.getElementById('board').scrollLeft = prevScroll;
       else scrollToWeek(s.day && s.day >= 1 ? firstOpenWeek(a, pm, t, s.week) : 0, true);
@@ -739,11 +814,11 @@
       '<button class="btn ghost" data-m="install">📲 Add to home screen</button>' +
       '<button class="btn ghost" data-m="out">Sign out</button></div>', function (el, close) {
       el.querySelector('[data-m=refresh]').onclick = function () { close(); refresh(); };
-      el.querySelector('[data-m=meet]').onclick = function () { close(); MINI.open(); };
+      el.querySelector('[data-m=meet]').onclick = function () { close(); motion('push', MINI.open); };
       var bp = el.querySelector('[data-m=pin]'); if (bp) bp.onclick = function () { close(); pinSheet(); };
       var b1 = el.querySelector('[data-m=mine]'); if (b1) b1.onclick = function () { close(); goMine(); };
       var b2 = el.querySelector('[data-m=team]'); if (b2) b2.onclick = function () { close(); goMyTeam(); };
-      var b3 = el.querySelector('[data-m=history]'); if (b3) b3.onclick = function () { close(); goHistory(); };
+      var b3 = el.querySelector('[data-m=history]'); if (b3) b3.onclick = function () { close(); motion('push', goHistory); };
       el.querySelector('[data-m=out]').onclick = function () { close(); signOut(); };
       el.querySelector('[data-m=install]').onclick = function () { close(); installHelp(); };
       el.querySelector('[data-m=cal]').onclick = function () { close(); calSheet(); };
@@ -1136,7 +1211,7 @@
         var it = l.itemId && item(l.itemId);
         return '<div><time>' + fmtTime(l.at) + ' · ' + esc(l.by) + '</time>' + esc(l.action) + (l.agentId ? ' · <b>' + esc(names[l.agentId] || l.agentId) + '</b>' : '') + (it ? ' · ' + esc(it.title) : '') + (l.detail ? ' <span class="note">(' + esc(l.detail) + ')</span>' : '') + '</div>';
       }).join('') : '<div class="empty">No history yet.</div>') + '</div></div>';
-    document.getElementById('back').onclick = goTeam;
+    document.getElementById('back').onclick = function () { motion('back', goTeam); };
   }
 
   /* ---------- leader: syllabus editing (agents never see these) ---------- */
@@ -1231,7 +1306,7 @@
 
   /* ---------- start ---------- */
   function home() { if (isGM() || st.view === 'team') goTeam(); else goAgent(st.me.id); }
-  window.APP = {api: api, sheet: sheet, confirmBox: confirmBox, toast: toast, esc: esc, fmtTime: fmtTime, topBar: topBar, showErr: showErr, isGM: isGM, home: home, ERR: ERR, st: st};
+  window.APP = {api: api, sheet: sheet, confirmBox: confirmBox, toast: toast, esc: esc, fmtTime: fmtTime, topBar: topBar, showErr: showErr, isGM: isGM, home: function () { motion('back', home); }, ERR: ERR, st: st};
   MINI.init(window.APP);
   var saved = ls('ks_code');
   if (saved) signIn(saved, ls('ks_demo') === '1'); else renderLogin();
