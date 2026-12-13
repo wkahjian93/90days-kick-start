@@ -40,7 +40,7 @@ Good to know:
 - Up to 4 hours per recording. Longer than that: stop and start a new recording at a break.
 
 ## After the meeting
-1. Tap **■ Stop**. mini mini writes the minutes, which takes about 1 minute for every 10 minutes recorded. You can close the app while it works.
+1. Tap **■ Stop**. mini mini has already turned most of the meeting into text while you were recording, so the minutes are usually ready about a minute after Stop, however long the meeting was. (An uploaded recording takes about 1 to 2 minutes for each hour, after it has been sent.) When the screen says the recording is saved, you can close the app.
 2. When the meeting shows **👀 Ready to check**, the GM or the person who recorded opens it:
    - Fix anything wrong. mini mini lists what it was **not sure about** at the top.
    - Under **Each person**, use **Send to** to choose which agent each name is. If you leave a name unmatched, nothing is sent for it.

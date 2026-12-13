@@ -519,7 +519,15 @@ var CORE = (function () {
     if (q.op === 'calFeed') return calFeed(q, store);   // REDEFINE Calendar collects with a personal link code
     var me = who(q, store);
     if (minutesMod && minutesMod.OPS[q.op]) { if (me.agent) cleanAgent(me.agent); return minutesMod.handle(q, store, me); }   // mini mini meeting minutes (minutes.js)
-    if (q.op === 'login') return me.role === 'leader' ? {role: 'leader'} : {role: 'agent', agent: publicAgent(me.agent)};
+    if (q.op === 'login') {
+      var lr = me.role === 'leader' ? {role: 'leader'} : {role: 'agent', agent: publicAgent(me.agent)};
+      if (q.full === true) lr.data = me.role === 'leader' ? board(store) : me.agent.kind === 'introducer' ? team(store, cleanAgent(me.agent)) : mine(store, cleanAgent(me.agent));   // the first screen in the same answer
+      return lr;
+    }
+    // Reading the boards changes nothing, so it does not wait for someone else's save.
+    if (q.op === 'board' && me.role === 'leader') return board(store);
+    if (q.op === 'mine' && me.role === 'agent' && me.agent.kind !== 'introducer') return mine(store, cleanAgent(me.agent));
+    if (q.op === 'team' && me.role === 'agent') return team(store, cleanAgent(me.agent));
     return store.withLock(function () {
       if (me.role === 'agent') return agentOp(q, store, cleanAgent(me.agent));
       return leaderOp(q, store);
@@ -995,7 +1003,9 @@ var CORE = (function () {
    Audio is deleted 30 days after approval; the text is kept.
 
    The store adds, on top of core.js's store: transcribe({b64, mime, name, prompt, keywords}) -> {text, languages}
-   and chat({system, user}) -> object (JSON answer). Both may throw; nothing here guesses. */
+   and chat({system, user}) -> object (JSON answer). Both may throw; nothing here guesses.
+   Optional, for speed: transcribeMany([{fileId, mime, name, prompt, keywords}]) -> [{text} or {err}] and chatMany([...]) -> [objects],
+   which send everything at the same time. */
 var MINUTES = (function () {
   var PART_SECS_MAX = 900;                  // a part is about 5 minutes; 15 is the most accepted
   var MAX_PART_B64 = 14 * 1024 * 1024;      // about 10 MB of audio per part
@@ -1004,7 +1014,7 @@ var MINUTES = (function () {
   var AUDIO_OK = /^audio\/(webm|mp4|ogg|mpeg|aac|x-m4a|m4a|wav|x-wav)(;.*)?$/;
   var KEYWORDS = ['REDEFINE', 'Great Eastern', 'ANP', 'MAE', 'GreatPlanner', 'ePartner', 'Kick Start', 'joinfield', 'prospect', 'follow up', 'mini mini', 'referral', 'closing', 'presentation'];
   var SECTION_CHARS = 18000;                // transcript per summary call; longer meetings are summarised in sections, then merged
-  var WORK_MS = 4 * 60 * 1000;              // one process call works up to 4 minutes (Apps Script stops at 6)
+  var WORK_MS = 4 * 60 * 1000;              // one process call starts new work for up to 4 minutes (Apps Script stops at 6)
   var TRIES = 3;
   var DAILY_MIN = 300;                      // team total of meeting audio sent to the AI per day (Malaysia time). Script property DAILY_MINUTES changes it.
 
@@ -1073,32 +1083,50 @@ var MINUTES = (function () {
     return {ok: true, meeting: m, usage: usage(store)};
   }
 
-  // Save one audio part (under the lock). Sending the same part twice is fine: the second is ignored.
+  /* Save one audio part. Sending the same part twice is fine: the second is ignored.
+     The audio file is written outside the lock, so a big upload never makes other people's saves wait. */
   function savePart(q, store, me) {
-    var rows = meetings(store), m = findMeeting(rows, str(q.id, 20));
-    if (m.by !== meKey(me)) fail('forbidden');
-    if (m.status !== 'recording' && m.status !== 'processing') fail('meeting_closed');
-    var n = Math.round(+q.n), secs = Math.round(+q.secs), mime = str(q.mime, 80).toLowerCase(), b64 = String(q.b64 || '');
-    if (!(n >= 0 && n < 200) || !(secs >= 0 && secs <= PART_SECS_MAX)) fail('invalid_request');
-    if (!AUDIO_OK.test(mime)) fail('file_type');
-    if (!b64 || b64.length > MAX_PART_B64 || !/^[A-Za-z0-9+\/=]+$/.test(b64)) fail('file_size');
-    var parts = store.load('mparts'), old = parts.filter(function (p) { return p.meetingId === m.id && +p.n === n; })[0];
-    if (old) return {ok: true, n: n, again: true};
+    var id = str(q.id, 20), n = Math.round(+q.n), secs = Math.round(+q.secs), mime = str(q.mime, 80).toLowerCase(), b64 = String(q.b64 || '');
+    function open(rows) {
+      var m = findMeeting(rows, id);
+      if (m.by !== meKey(me)) fail('forbidden');
+      if (m.status !== 'recording' && m.status !== 'processing') fail('meeting_closed');
+      return m;
+    }
+    function same(parts) { return parts.some(function (p) { return p.meetingId === id && +p.n === n; }); }
     // Today's team limit is reached: refuse this part. The minutes are written from the parts before it.
-    if (usedSecs(store, parts) >= capMin(store) * 60) {
+    function capped() {
+      var rows = meetings(store), m = open(rows);
       m.capped = hasCap(m) ? Math.min(+m.capped, n) : n;
       if (m.status === 'processing' && +m.parts > +m.capped) { m.parts = +m.capped; if (!m.parts) m.status = 'empty'; }
       store.save('meetings', rows);
-      fail('minutes_limit');
+      return 'minutes_limit';
     }
-    var ext = /mp4|m4a|aac/.test(mime) ? 'm4a' : /ogg/.test(mime) ? 'ogg' : /mpeg/.test(mime) ? 'mp3' : /wav/.test(mime) ? 'wav' : 'webm';
-    var f = store.putFile({id: m.id, name: '🎙 ' + m.title}, 'part ' + (n + 1) + '.' + ext, mime.split(';')[0], b64);
-    var marks = arr(q.marks).map(function (x) { return Math.round(+x); }).filter(function (x) { return x >= 0 && x <= secs + 5; }).slice(0, 50);
-    parts.push({meetingId: m.id, n: n, fileId: f.id, mime: mime.split(';')[0], secs: secs, marks: marks, status: 'saved', text: '', err: '', tries: 0, at: C.nowIso(store)});
-    store.save('mparts', parts);
-    m.updated = C.nowIso(store);
-    store.save('meetings', rows);
-    return {ok: true, n: n};
+    function over(parts) { return usedSecs(store, parts) >= capMin(store) * 60; }
+
+    var m0 = open(meetings(store));
+    if (!(n >= 0 && n < 200) || !(secs >= 0 && secs <= PART_SECS_MAX)) fail('invalid_request');
+    if (!AUDIO_OK.test(mime)) fail('file_type');
+    if (!b64 || b64.length > MAX_PART_B64 || !/^[A-Za-z0-9+\/=]+$/.test(b64)) fail('file_size');
+    var before = store.load('mparts');
+    if (same(before)) return {ok: true, n: n, again: true};
+    if (over(before)) fail(store.withLock(capped));
+    var f = store.putFile({id: m0.id, name: '🎙 ' + m0.title}, 'part ' + (n + 1) + '.' + extOf(mime), mime.split(';')[0], b64), kept = false;
+    try {
+      var r = store.withLock(function () {
+        var rows = meetings(store), m = open(rows), parts = store.load('mparts');
+        if (same(parts)) return {ok: true, n: n, again: true};
+        if (over(parts)) return {err: capped()};
+        var marks = arr(q.marks).map(function (x) { return Math.round(+x); }).filter(function (x) { return x >= 0 && x <= secs + 5; }).slice(0, 50);
+        parts.push({meetingId: m.id, n: n, fileId: f.id, mime: mime.split(';')[0], secs: secs, marks: marks, status: 'saved', text: '', err: '', tries: 0, at: C.nowIso(store)});
+        store.save('mparts', parts); kept = true;
+        m.updated = C.nowIso(store);
+        store.save('meetings', rows);
+        return {ok: true, n: n};
+      });
+      if (r.err) fail(r.err);
+      return r;
+    } finally { if (!kept) { try { store.trashFile(f.id); } catch (e) {} } }   // sent twice, or the meeting was closed meanwhile
   }
 
   function finish(q, store, me) {
@@ -1116,16 +1144,32 @@ var MINUTES = (function () {
   }
 
   /* ---------- transcribe + summarise (the slow part, outside the lock) ---------- */
-  function transcribeOne(store, m, p) {
-    var f = store.getFile(p.fileId);
-    if (!f || !f.b64) throw new Error(f && f.tooBig ? 'audio part too big' : 'audio part missing');
+  function extOf(mime) { return /mp4|m4a|aac/.test(mime) ? 'm4a' : /wav/.test(mime) ? 'wav' : /mpeg/.test(mime) ? 'mp3' : /ogg/.test(mime) ? 'ogg' : 'webm'; }
+  // Several waiting parts go to the speech-to-text at the same time. A big part (WAV, or a long one) counts as two.
+  var BATCH = 4;
+  function nextBatch(waiting) {
+    var out = [], size = 0;
+    waiting.some(function (p) { var w = /wav/.test(p.mime) || +p.secs > 420 ? 2 : 1; if (out.length && size + w > BATCH) return true; out.push(p); size += w; return size >= BATCH; });
+    return out;
+  }
+  // -> one {text} or {err} for each part, in the same order
+  function transcribeParts(store, m, list) {
     var names = arr(m.people).map(function (x) { return x.name; }), words = wordList(C.settingsObj(store).words);
     var others = store.load('agents').filter(function (a) { return a.active !== false && a.active !== 'false'; }).map(function (a) { return a.name; });
     // the GM's words first, then who is in the meeting, the built-in terms, and the rest of the team while there is room
-    var r = store.transcribe({b64: f.b64, mime: p.mime, name: 'part' + (+p.n + 1) + '.' + (/mp4|m4a|aac/.test(p.mime) ? 'm4a' : /wav/.test(p.mime) ? 'wav' : /mpeg/.test(p.mime) ? 'mp3' : /ogg/.test(p.mime) ? 'ogg' : 'webm'),
-      keywords: uniq(words.concat(names, KEYWORDS, others)).slice(0, 60),
-      prompt: '马来西亚保险团队的会议/培训，华语为主，夹杂英语和马来语。Malaysian insurance agency meeting, mostly Mandarin with English and Malay.' + (names.length ? ' People: ' + names.join(', ') + '.' : '') + (words.length ? ' Team words: ' + words.join(', ') + '.' : '')});
-    return str(r && r.text);
+    var keywords = uniq(words.concat(names, KEYWORDS, others)).slice(0, 60);
+    var prompt = '马来西亚保险团队的会议/培训，华语为主，夹杂英语和马来语。Malaysian insurance agency meeting, mostly Mandarin with English and Malay.' + (names.length ? ' People: ' + names.join(', ') + '.' : '') + (words.length ? ' Team words: ' + words.join(', ') + '.' : '');
+    var asks = list.map(function (p) { return {fileId: p.fileId, mime: p.mime, name: 'part' + (+p.n + 1) + '.' + extOf(p.mime), keywords: keywords, prompt: prompt}; });
+    function bad(e) { return {err: str(e && (e.appCode || e.message), 200) || 'failed'}; }
+    function good(r) { return r && r.err ? {err: str(r.err, 200)} : {text: str(r && r.text)}; }
+    if (store.transcribeMany) { try { return store.transcribeMany(asks).map(good); } catch (e) { return asks.map(function () { return bad(e); }); } }
+    return asks.map(function (o) {
+      try {
+        var f = store.getFile(o.fileId);
+        if (!f || !f.b64) throw new Error(f && f.tooBig ? 'audio part too big' : 'audio part missing');
+        o.b64 = f.b64; return good(store.transcribe(o));
+      } catch (e) { return bad(e); }
+    });
   }
 
   function rules(store, names, merging) {
@@ -1200,7 +1244,8 @@ var MINUTES = (function () {
     var out;
     if (sections.length <= 1) out = store.chat({system: rules(store, names, false), user: sections[0] || '（没有内容）'});
     else {
-      var pieces = sections.map(function (s) { return store.chat({system: rules(store, names, false), user: s}); });
+      var asks = sections.map(function (s) { return {system: rules(store, names, false), user: s}; });
+      var pieces = store.chatMany ? store.chatMany(asks) : asks.map(function (a) { return store.chat(a); });   // the sections at the same time
       out = store.chat({system: rules(store, names, true), user: JSON.stringify(pieces)});
     }
     var s = cleanSummary(out);
@@ -1211,76 +1256,105 @@ var MINUTES = (function () {
     return s;
   }
 
-  /* One call does as much as fits in about 4 minutes: transcribe parts that are waiting, then (when every part is in)
-     write the summary. Safe to call again and again from the phone or the 10-minute timer: two at once never work on the same meeting. */
+  /* One call does as much as fits in about 4 minutes. While the meeting is still being recorded it turns the parts that
+     have arrived into text, so when the recording stops only the last part and the summary are left. After the stop, and when
+     every part is in, it writes the summary. Safe to call again and again from the phone or the 10-minute timer: two at once
+     never work on the same meeting (m.work is renewed after every step; older than STALE_MS means that run died). */
+  var STALE_MS = 3 * 60 * 1000;
+  function look(store, id) {
+    var m = findMeeting(meetings(store), id), parts = partsOf(store, id), waiting = parts.filter(function (p) { return p.status === 'saved'; });
+    // every part the phone made is in, or the phone has gone quiet for 2 hours (then go ahead with what arrived)
+    var allIn = m.status === 'processing' && (parts.length >= +m.parts || store.now() - Date.parse(m.ended || m.updated) > 2 * 3600000);
+    return {m: m, parts: parts, waiting: waiting, ready: allIn && !waiting.length,
+      toDo: (m.status === 'recording' || m.status === 'processing') && (waiting.length > 0 || allIn),
+      taken: !!m.work && store.now() - Date.parse(m.work) < STALE_MS};
+  }
+  function setMeeting(store, id, patch) {   // under the lock
+    var rows = meetings(store), x = rows.filter(function (r) { return r.id === id; })[0];
+    if (x) { patch(x); store.save('meetings', rows); }
+    return x;
+  }
   function process(store, id, meOrNull) {
-    var t0 = Date.now(), m;
+    var t0 = Date.now(), v = look(store, id);
+    if (meOrNull && !canManage(v.m, meOrNull)) fail('forbidden');
+    if (!v.toDo || v.taken) return progress(store, id);   // nothing to do right now: no lock needed
     var claimed = store.withLock(function () {
-      var rows = meetings(store); m = findMeeting(rows, id);
-      if (meOrNull && !canManage(m, meOrNull)) fail('forbidden');
-      if (m.status !== 'processing') return false;
-      if (m.work && store.now() - Date.parse(m.work) < WORK_MS + 60000) return false;
-      m.work = C.nowIso(store); store.save('meetings', rows); return true;
+      v = look(store, id);
+      if (!v.toDo || v.taken) return false;
+      setMeeting(store, id, function (x) { x.work = C.nowIso(store); }); return true;
     });
     if (!claimed) return progress(store, id);
+    var tried = {}, ended = false;
     try {
-      var ended = Date.parse(m.ended || m.updated);
-      partsOf(store, id).forEach(function (p) {
-        if (Date.now() - t0 > WORK_MS || p.status !== 'saved') return;
-        var text = '', err = '';
-        try { text = transcribeOne(store, m, p); } catch (e) { err = str(e && (e.appCode || e.message), 200) || 'failed'; }
+      for (;;) {
+        var list = nextBatch(v.waiting.filter(function (p) { return !tried[p.n]; }));
+        if (!list.length || Date.now() - t0 > WORK_MS) break;
+        list.forEach(function (p) { tried[p.n] = 1; });
+        var res = transcribeParts(store, v.m, list);
         store.withLock(function () {
-          var all = store.load('mparts'), x = all.filter(function (r) { return r.meetingId === id && +r.n === +p.n; })[0];
-          if (!x) return;
-          x.tries = (+x.tries || 0) + 1;
-          if (!err) { x.text = text; x.status = 'done'; x.err = ''; }
-          else { x.err = err; if (x.tries >= TRIES) x.status = 'failed'; }
+          var all = store.load('mparts');
+          list.forEach(function (p, i) {
+            var x = all.filter(function (r) { return r.meetingId === id && +r.n === +p.n; })[0], r = res[i] || {err: 'failed'};
+            if (!x) return;
+            x.tries = (+x.tries || 0) + 1;
+            if (!r.err) { x.text = r.text; x.status = 'done'; x.err = ''; }
+            else {
+              x.err = r.err;
+              if (v.m.status === 'recording') x.tries = Math.min(x.tries, TRIES - 1);   // plenty of time left: never give up on a part before the Stop
+              else if (x.tries >= TRIES) x.status = 'failed';
+            }
+          });
           store.save('mparts', all);
+          setMeeting(store, id, function (x) { x.work = C.nowIso(store); });
+          v = look(store, id);   // parts that arrived, or a Stop, meanwhile
         });
-      });
-      var parts = partsOf(store, id), waiting = parts.some(function (p) { return p.status === 'saved'; });
-      // every part the phone made is in, or the phone has gone quiet for 2 hours (then go ahead with what arrived)
-      var allIn = parts.length >= +m.parts || store.now() - ended > 2 * 3600000;
-      if (!waiting && allIn && Date.now() - t0 < WORK_MS && parts.some(function (p) { return p.status === 'done'; })) {
-        var s, err2 = '';
-        try { s = summarise(store, m, parts); } catch (e) { err2 = str(e && (e.appCode || e.message), 200) || 'failed'; }
-        store.withLock(function () {
-          var rows = meetings(store), x = findMeeting(rows, id);
-          if (s) { s.missing = Math.max(0, +x.parts - parts.length); s.failedParts = parts.filter(function (p) { return p.status === 'failed'; }).length; x.summary = JSON.stringify(s); x.status = 'review'; x.err = ''; C.log(store, 'mini mini', 'meeting summary ready', '', '', x.title); }
-          else x.err = 'summary: ' + err2;
-          x.work = ''; x.updated = C.nowIso(store); store.save('meetings', rows);
-        });
-      } else if (!waiting && allIn && !parts.some(function (p) { return p.status === 'done'; })) {
-        store.withLock(function () { var rows = meetings(store), x = findMeeting(rows, id); x.status = 'failed'; x.err = 'no part could be turned into text'; x.work = ''; store.save('meetings', rows); });
-      } else {
-        store.withLock(function () { var rows = meetings(store), x = findMeeting(rows, id); x.work = ''; store.save('meetings', rows); });
       }
-    } catch (e) {
-      store.withLock(function () { var rows = meetings(store), x = rows.filter(function (r) { return r.id === id; })[0]; if (x) { x.work = ''; store.save('meetings', rows); } });
-      throw e;
+      if (v.ready && Date.now() - t0 < WORK_MS) {
+        var m = v.m, parts = v.parts, s = null, err = '';
+        if (parts.some(function (p) { return p.status === 'done'; })) { try { s = summarise(store, m, parts); } catch (e) { err = str(e && (e.appCode || e.message), 200) || 'failed'; } }
+        store.withLock(function () {
+          setMeeting(store, id, function (x) {
+            x.work = ''; ended = true;
+            if (x.status !== 'processing') return;   // finished or removed by another run meanwhile: leave it alone
+            if (s) { s.missing = Math.max(0, +x.parts - parts.length); s.failedParts = parts.filter(function (p) { return p.status === 'failed'; }).length; x.summary = JSON.stringify(s); x.status = 'review'; x.err = ''; C.log(store, 'mini mini', 'meeting summary ready', '', '', x.title); }
+            else if (err) x.err = 'summary: ' + err;
+            else { x.status = 'failed'; x.err = 'no part could be turned into text'; }
+            x.updated = C.nowIso(store);
+          });
+        });
+      }
+    } finally {
+      if (!ended) store.withLock(function () { setMeeting(store, id, function (x) { x.work = ''; }); });
     }
     return progress(store, id);
   }
   function progress(store, id) {
     var m = findMeeting(meetings(store), id), parts = partsOf(store, id);
     return {ok: true, id: id, status: m.status, err: m.err, expected: +m.parts, got: parts.length,
-      done: parts.filter(function (p) { return p.status === 'done' || p.status === 'failed'; }).length, working: !!m.work};
+      done: parts.filter(function (p) { return p.status === 'done' || p.status === 'failed'; }).length,
+      working: !!m.work && store.now() - Date.parse(m.work) < STALE_MS};
+  }
+  // For the waiting screen: how far it is and, the moment it is finished, the whole meeting (no second request needed).
+  function withDetail(p, q, store, me) {
+    if (p.status !== 'recording' && p.status !== 'processing') p.detail = get({id: p.id}, store, me);
+    return p;
   }
 
   /* ---------- reading ---------- */
-  function light(store, m, me) {
-    var s = parseObj(m.summary), tasks = store.load('mtasks').filter(function (t) { return t.meetingId === m.id; });
+  function light(store, m, me, allTasks) {
+    var s = parseObj(m.summary), tasks = (allTasks || store.load('mtasks')).filter(function (t) { return t.meetingId === m.id; });
     var o = {id: m.id, title: m.title, series: str(m.series, 80), byName: m.byName, started: m.started, ended: m.ended, secs: +m.secs, status: m.status, people: m.people,
       keepUntil: new Date(Date.parse(m.started) + KEEP_DAYS * 86400000).toISOString(), manage: canManage(m, me), next: parseObj(m.next), approved: m.approved, headline: s && s.summary && s.summary[0] || ''};
     if (o.manage) { o.tasksTotal = tasks.length; o.tasksDone = tasks.filter(function (t) { return C.truthy(t.done); }).length; o.err = m.err; }
     return o;
   }
   function list(store, me) {
-    var rows = meetings(store).filter(function (m) { return canManage(m, me) || (m.status === 'approved' && isIn(m, me)); })
+    var all = meetings(store), tasks = store.load('mtasks');
+    var rows = all.filter(function (m) { return canManage(m, me) || (m.status === 'approved' && isIn(m, me)); })
       .sort(function (a, b) { return a.started < b.started ? 1 : -1; }).slice(0, 100);
-    var mine = me.role === 'leader' ? [] : store.load('mtasks').filter(function (t) { return t.agentId === me.agent.id && (t.kind !== 'comment' || C.truthy(t.shared)); });
-    var titles = {}; meetings(store).forEach(function (m) { titles[m.id] = m.title; });
-    return {ok: true, me: {name: meName(store, me)}, usage: usage(store), meetings: rows.map(function (m) { return light(store, m, me); }),
+    var mine = me.role === 'leader' ? [] : tasks.filter(function (t) { return t.agentId === me.agent.id && (t.kind !== 'comment' || C.truthy(t.shared)); });
+    var titles = {}; all.forEach(function (m) { titles[m.id] = m.title; });
+    return {ok: true, me: {name: meName(store, me)}, usage: usage(store), meetings: rows.map(function (m) { return light(store, m, me, tasks); }),
       myTasks: mine.map(function (t) { return taskOut(t, titles[t.meetingId]); }).sort(function (a, b) { return (a.done - b.done) || (a.updated < b.updated ? 1 : -1); }).slice(0, 200)};
   }
   function taskOut(t, title) { return {id: t.id, meetingId: t.meetingId, meeting: title || '', agentId: t.agentId, kind: t.kind, text: t.text, due: t.due, shared: C.truthy(t.shared), done: C.truthy(t.done), doneAt: t.doneAt, updated: t.updated}; }
@@ -1345,7 +1419,7 @@ var MINUTES = (function () {
     m.status = 'approved'; m.approved = m.approved || t; m.approvedBy = meName(store, me); m.updated = t;
     store.save('meetings', rows);
     C.log(store, meName(store, me), 'approved meeting minutes', '', '', m.title + ' · ' + n + ' item(s) to ' + Object.keys(sent).length + ' people' + (nx ? ' · next ' + nx.date : ''));
-    return {ok: true, sentTo: Object.keys(sent).length, items: n, next: nx};
+    return {ok: true, sentTo: Object.keys(sent).length, items: n, next: nx, detail: get({id: m.id}, store, me)};
   }
 
   function tick(q, store, me) {
@@ -1392,19 +1466,22 @@ var MINUTES = (function () {
   }
 
   /* ---------- routing: called by core.js handle() ---------- */
-  var OPS = {mtNames: 1, mtStart: 1, mtPart: 1, mtFinish: 1, mtProcess: 1, mtList: 1, mtGet: 1, mtDraft: 1, mtApprove: 1, mtTick: 1, mtPeople: 1, mtDelete: 1, mtRetry: 1};
+  var OPS = {mtNames: 1, mtStart: 1, mtPart: 1, mtFinish: 1, mtProcess: 1, mtProgress: 1, mtList: 1, mtGet: 1, mtDraft: 1, mtApprove: 1, mtTick: 1, mtPeople: 1, mtDelete: 1, mtRetry: 1};
   function handle(q, store, me) {
     switch (q.op) {
-      case 'mtProcess': return process(store, str(q.id, 20), me);   // manages its own lock (AI calls run outside it)
-      case 'mtPart': return store.withLock(function () { return savePart(q, store, me); });
+      // these two take the lock themselves, only for the moment they write
+      case 'mtProcess': return withDetail(process(store, str(q.id, 20), me), q, store, me);
+      case 'mtPart': return savePart(q, store, me);
+      // reading never waits for someone else's save
+      case 'mtProgress': if (!canManage(findMeeting(meetings(store), str(q.id, 20)), me)) fail('forbidden'); return withDetail(progress(store, str(q.id, 20)), q, store, me);
+      case 'mtNames': return {ok: true, people: store.load('agents').filter(function (a) { return a.active !== false && a.active !== 'false'; }).map(function (a) { return {id: a.id, name: a.name}; }).sort(function (x, y) { return x.name.localeCompare(y.name); })};
+      case 'mtList': return list(store, me);
+      case 'mtGet': return get(q, store, me);
     }
     return store.withLock(function () {
       switch (q.op) {
-        case 'mtNames': return {ok: true, people: store.load('agents').filter(function (a) { return a.active !== false && a.active !== 'false'; }).map(function (a) { return {id: a.id, name: a.name}; }).sort(function (x, y) { return x.name.localeCompare(y.name); })};
         case 'mtStart': return start(q, store, me);
         case 'mtFinish': return finish(q, store, me);
-        case 'mtList': return list(store, me);
-        case 'mtGet': return get(q, store, me);
         case 'mtDraft': return saveDraft(q, store, me);
         case 'mtApprove': return approve(q, store, me);
         case 'mtTick': return tick(q, store, me);
@@ -1450,7 +1527,7 @@ var MINUTES = (function () {
       store.save('meetings', rows.filter(function (m) { return m.status !== 'gone'; }));
     });
     var done = 0;
-    meetings(store).filter(function (m) { return m.status === 'processing'; }).forEach(function (m) {
+    meetings(store).filter(function (m) { return m.status === 'processing' || m.status === 'recording'; }).forEach(function (m) {
       try { process(store, m.id, null); done++; } catch (e) { /* tried again in 10 minutes */ }
     });
     return {stopped: stopped, processed: done, audioDeleted: cleaned, expired: expired};
@@ -1512,17 +1589,19 @@ function doPost(e) {
 
 var GAS = (function () {
   var P = PropertiesService.getScriptProperties();
-  var cache = {};
+  var cache = {}, gaps = {}, theBook = null, tabs = {};   // one request opens the Sheet, and each tab, only once
 
   function book() {
+    if (theBook) return theBook;
     var id = P.getProperty('SHEET_ID');
-    if (id) { try { return SpreadsheetApp.openById(id); } catch (e) {} }
-    var b = SpreadsheetApp.create('90Days Kick Start Data');
-    P.setProperty('SHEET_ID', b.getId());
-    return b;
+    if (id) { try { return theBook = SpreadsheetApp.openById(id); } catch (e) {} }
+    theBook = SpreadsheetApp.create('90Days Kick Start Data');
+    P.setProperty('SHEET_ID', theBook.getId());
+    return theBook;
   }
 
   function tab(name) {
+    if (tabs[name]) return tabs[name];
     var b = book(), s = b.getSheetByName(name), cols = CORE.TABLES[name];
     if (!s) {
       s = b.insertSheet(name);
@@ -1536,7 +1615,7 @@ var GAS = (function () {
       s.getRange(1, 1, 1, cols.length).setValues([cols]).setFontWeight('bold');
       s.getRange(1, 1, s.getMaxRows(), cols.length).setNumberFormat('@');
     }
-    return s;
+    return tabs[name] = s;
   }
 
   function cell(v, col) {
@@ -1550,23 +1629,48 @@ var GAS = (function () {
   function load(name) {
     if (cache[name]) return JSON.parse(JSON.stringify(cache[name]));
     var cols = CORE.TABLES[name], s = tab(name), n = s.getLastRow() - 1, rows = [];
+    gaps[name] = false;
     if (n > 0) s.getRange(2, 1, n, cols.length).getValues().forEach(function (r) {
-      if (r.every(function (v) { return v === '' || v === null; })) return;   // skip blank rows
+      if (r.every(function (v) { return v === '' || v === null; })) { gaps[name] = true; return; }   // skip blank rows
       var o = {}; cols.forEach(function (c, i) { o[c] = cell(r[i], c); }); rows.push(o);
     });
     cache[name] = rows;
     return JSON.parse(JSON.stringify(rows));
   }
 
+  function toVals(cols, rows) { return rows.map(function (o) { return cols.map(function (c) { var v = o[c]; return CORE.JSON_COLS[c] ? JSON.stringify(v || []) : (v === undefined || v === null ? '' : String(v)); }); }); }
+  /* Writes only the rows that changed since this table was read (one tick saved = one row written, not the whole tab).
+     When rows were removed, when the tab has blank rows in between, or when it was not read in this request, everything is written. */
   function save(name, rows) {
-    var cols = CORE.TABLES[name], s = tab(name), old = s.getLastRow() - 1;
-    var vals = rows.map(function (o) { return cols.map(function (c) { var v = o[c]; return CORE.JSON_COLS[c] ? JSON.stringify(v || []) : (v === undefined || v === null ? '' : String(v)); }); });
-    if (vals.length) s.getRange(2, 1, vals.length, cols.length).setNumberFormat('@').setValues(vals);
-    if (old > vals.length) s.getRange(vals.length + 2, 1, old - vals.length, cols.length).clearContent();
+    var cols = CORE.TABLES[name], s = tab(name), vals = toVals(cols, rows), before = cache[name], runs = null, i;
+    if (before && !gaps[name] && vals.length >= before.length) {
+      var was = toVals(cols, before), from = -1; runs = [];
+      for (i = 0; i <= vals.length; i++) {
+        var changed = i < vals.length && !(i < was.length && was[i].every(function (v, k) { return v === vals[i][k]; }));
+        if (changed && from < 0) from = i;
+        if (!changed && from >= 0) { runs.push([from, i]); from = -1; }
+      }
+      if (runs.length > 8) runs = null;   // many scattered rows: one big write is quicker
+    }
+    if (!before || vals.length > before.length) { var more = vals.length + 1 - s.getMaxRows(); if (more > 0) s.insertRowsAfter(s.getMaxRows(), more + 200); }
+    if (runs) runs.forEach(function (r) { s.getRange(r[0] + 2, 1, r[1] - r[0], cols.length).setNumberFormat('@').setValues(vals.slice(r[0], r[1])); });
+    else {
+      var old = s.getLastRow() - 1;
+      if (vals.length) s.getRange(2, 1, vals.length, cols.length).setNumberFormat('@').setValues(vals);
+      if (old > vals.length) s.getRange(vals.length + 2, 1, old - vals.length, cols.length).clearContent();
+      gaps[name] = false;
+    }
     cache[name] = JSON.parse(JSON.stringify(rows));
   }
 
+  // The folder's id is remembered for 6 hours: looking a folder up by name in Drive is slow, and a meeting saves many parts.
   function folder(agent) {
+    var c = CacheService.getScriptCache(), key = 'folder ' + agent.id, id = c.get(key), f = null;
+    if (id) { try { f = DriveApp.getFolderById(id); if (f.isTrashed()) f = null; } catch (e) { f = null; } }
+    if (!f) { f = findFolder(agent); c.put(key, f.getId(), 21600); }
+    return f;
+  }
+  function findFolder(agent) {
     var rootId = P.getProperty('FOLDER_ID'), root;
     try { root = rootId && DriveApp.getFolderById(rootId); } catch (e) {}
     if (!root) { root = DriveApp.createFolder('90Days Kick Start Homework'); P.setProperty('FOLDER_ID', root.getId()); }
@@ -1574,9 +1678,41 @@ var GAS = (function () {
     return it.hasNext() ? it.next() : root.createFolder(name);
   }
 
+  /* ---------- mini mini: OpenAI speech to text (Mandarin + English + Malay) and the summary. The key stays in Script properties. ---------- */
+  function aiKey() { var key = P.getProperty('OPENAI_API_KEY'); if (!key) { var e = new Error('ai_no_key'); e.appCode = 'ai_no_key'; throw e; } return key; }
+  function answer(r, what) {
+    var j = {}; try { j = JSON.parse(r.getContentText()); } catch (e) {}
+    if (r.getResponseCode() !== 200) throw new Error(what + ' ' + r.getResponseCode() + ': ' + ((j.error && j.error.message) || '').slice(0, 150));
+    return j;
+  }
+  function speechAsk(o, key) {   // o.bytes: the audio
+    var b = 'mm' + Utilities.getUuid().replace(/-/g, ''), NL = '\r\n', head = '';
+    function field(k, v) { head += '--' + b + NL + 'Content-Disposition: form-data; name="' + k + '"' + NL + NL + v + NL; }
+    field('model', P.getProperty('TRANSCRIBE_MODEL') || 'gpt-transcribe');
+    ['zh', 'en', 'ms'].forEach(function (l) { field('languages[]', l); });
+    (o.keywords || []).forEach(function (k) { field('keywords[]', k); });
+    if (o.prompt) field('prompt', o.prompt);
+    head += '--' + b + NL + 'Content-Disposition: form-data; name="file"; filename="' + o.name + '"' + NL + 'Content-Type: ' + o.mime + NL + NL;
+    return {url: 'https://api.openai.com/v1/audio/transcriptions', method: 'post', contentType: 'multipart/form-data; boundary=' + b, headers: {Authorization: 'Bearer ' + key}, muteHttpExceptions: true,
+      payload: Utilities.newBlob(head).getBytes().concat(o.bytes, Utilities.newBlob(NL + '--' + b + '--' + NL).getBytes())};
+  }
+  function chatAsk(o, key) {
+    return {url: 'https://api.openai.com/v1/chat/completions', method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: {Authorization: 'Bearer ' + key},
+      payload: JSON.stringify({model: P.getProperty('SUMMARY_MODEL') || 'gpt-6.2-sol', response_format: {type: 'json_object'},
+        messages: [{role: 'system', content: o.system}, {role: 'user', content: o.user}]})};
+  }
+  function chatMany(list) {
+    var key = aiKey();
+    return UrlFetchApp.fetchAll(list.map(function (o) { return chatAsk(o, key); })).map(function (r) { return JSON.parse(answer(r, 'summary').choices[0].message.content); });
+  }
+
   return {
     load: load, save: save,
-    withLock: function (fn) { var l = LockService.getScriptLock(); l.waitLock(20000); try { cache = {}; return fn(); } finally { l.releaseLock(); } },
+    withLock: function (fn) {
+      var l = LockService.getScriptLock(); l.waitLock(20000);
+      try { cache = {}; return fn(); }
+      finally { try { SpreadsheetApp.flush(); } finally { l.releaseLock(); } }   // everything is really in the Sheet before the next save may start
+    },
     prop: function (k) { return P.getProperty(k) || ''; },
     fails: function (add) {
       var c = CacheService.getScriptCache(), n = +(c.get('fails') || 0);
@@ -1618,35 +1754,23 @@ var GAS = (function () {
     },
     trashFile: function (id) { DriveApp.getFileById(id).setTrashed(true); },   // Drive keeps trash for 30 days
     mail: function (to, subject, body) { MailApp.sendEmail({to: to, subject: subject, body: body, name: 'REDEFINE Meeting App'}); },
-    // mini mini: OpenAI speech to text (Mandarin + English + Malay) and the summary. The key stays in Script properties.
-    transcribe: function (o) {
-      var key = P.getProperty('OPENAI_API_KEY'); if (!key) { var e = new Error('ai_no_key'); e.appCode = 'ai_no_key'; throw e; }
-      var b = 'mm' + Utilities.getUuid().replace(/-/g, ''), bytes = [];
-      function add(x) { bytes = bytes.concat(typeof x === 'string' ? Utilities.newBlob(x).getBytes() : x); }
-      var NL = '\r\n';
-      function field(k, v) { add('--' + b + NL + 'Content-Disposition: form-data; name="' + k + '"' + NL + NL + v + NL); }
-      field('model', P.getProperty('TRANSCRIBE_MODEL') || 'gpt-transcribe');
-      ['zh', 'en', 'ms'].forEach(function (l) { field('languages[]', l); });
-      (o.keywords || []).forEach(function (k) { field('keywords[]', k); });
-      if (o.prompt) field('prompt', o.prompt);
-      add('--' + b + NL + 'Content-Disposition: form-data; name="file"; filename="' + o.name + '"' + NL + 'Content-Type: ' + o.mime + NL + NL);
-      add(Utilities.base64Decode(o.b64)); add(NL + '--' + b + '--' + NL);
-      var r = UrlFetchApp.fetch('https://api.openai.com/v1/audio/transcriptions', {method: 'post', contentType: 'multipart/form-data; boundary=' + b,
-        payload: bytes, headers: {Authorization: 'Bearer ' + key}, muteHttpExceptions: true});
-      var j = {}; try { j = JSON.parse(r.getContentText()); } catch (e2) {}
-      if (r.getResponseCode() !== 200) throw new Error('transcribe ' + r.getResponseCode() + ': ' + ((j.error && j.error.message) || '').slice(0, 150));
-      return {text: j.text || '', languages: (j.languages || []).map(function (x) { return x.code; }).join(',')};
+    // Several audio parts at the same time, straight from Drive. One part that fails does not stop the others.
+    transcribeMany: function (list) {
+      var key = aiKey(), out = [], asks = [], at = [];
+      list.forEach(function (o, i) {
+        try {
+          var bytes = DriveApp.getFileById(o.fileId).getBlob().getBytes();
+          if (bytes.length > 9 * 1024 * 1024) throw new Error('audio part too big');
+          asks.push(speechAsk({bytes: bytes, mime: o.mime, name: o.name, keywords: o.keywords, prompt: o.prompt}, key)); at.push(i);
+        } catch (e) { out[i] = {err: String(e && e.message || e)}; }
+      });
+      if (asks.length) UrlFetchApp.fetchAll(asks).forEach(function (r, k) {
+        try { out[at[k]] = {text: answer(r, 'transcribe').text || ''}; } catch (e) { out[at[k]] = {err: String(e && e.message || e)}; }
+      });
+      return out;
     },
-    chat: function (o) {
-      var key = P.getProperty('OPENAI_API_KEY'); if (!key) { var e = new Error('ai_no_key'); e.appCode = 'ai_no_key'; throw e; }
-      var r = UrlFetchApp.fetch('https://api.openai.com/v1/chat/completions', {method: 'post', contentType: 'application/json', muteHttpExceptions: true,
-        headers: {Authorization: 'Bearer ' + key},
-        payload: JSON.stringify({model: P.getProperty('SUMMARY_MODEL') || 'gpt-6.2-sol', response_format: {type: 'json_object'},
-          messages: [{role: 'system', content: o.system}, {role: 'user', content: o.user}]})});
-      var j = {}; try { j = JSON.parse(r.getContentText()); } catch (e2) {}
-      if (r.getResponseCode() !== 200) throw new Error('summary ' + r.getResponseCode() + ': ' + ((j.error && j.error.message) || '').slice(0, 150));
-      return JSON.parse(j.choices[0].message.content);
-    }
+    chatMany: chatMany,
+    chat: function (o) { return chatMany([o])[0]; }
   };
 })();
 

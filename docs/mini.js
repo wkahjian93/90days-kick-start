@@ -37,41 +37,68 @@ var MINI = (function () {
     return idb().then(function (d) { return new Promise(function (res, rej) { var t = d.transaction('parts', mode), s = t.objectStore('parts'), out = fn(s); t.oncomplete = function () { res(out && out.result); }; t.onerror = function () { rej(t.error); }; }); });
   }
   var memParts = {};   // fallback when IndexedDB is blocked (private mode)
-  function putPart(p) { return idbDo('readwrite', function (s) { return s.put(p); }).catch(function () { memParts[p.k] = p; }); }
-  function delPart(k) { delete memParts[k]; return idbDo('readwrite', function (s) { return s.delete(k); }).catch(function () {}); }
+  /* Which parts are waiting to be sent is also kept in memory, so counting them (every second while recording) never opens the saved sound. */
+  var ready = {}, readyLoaded = null;
+  function putPart(p) {   // listed as waiting only after it is really kept, so it can never be picked up too early and lost
+    return idbDo('readwrite', function (s) { return s.put(p); }).catch(function () { memParts[p.k] = p; }).then(function () { if (p.ready) ready[p.k] = {k: p.k, id: p.id, n: p.n}; });
+  }
+  function delPart(k) { delete ready[k]; delete memParts[k]; return idbDo('readwrite', function (s) { return s.delete(k); }).catch(function () {}); }
+  function getPart(k) { return memParts[k] ? Promise.resolve(memParts[k]) : idbDo('readonly', function (s) { return s.get(k); }); }   // a phone storage hiccup is thrown, so the part is tried again and never dropped
   function allParts() { return idbDo('readonly', function (s) { return s.getAll(); }).then(function (r) { return (r || []).concat(Object.values(memParts)); }, function () { return Object.values(memParts); }); }
+  function loadReady() {   // once: parts left from the last time the app was open
+    return readyLoaded = readyLoaded || allParts().then(function (l) { l.forEach(function (p) { if (p.ready && !ready[p.k]) ready[p.k] = {k: p.k, id: p.id, n: p.n}; }); });
+  }
 
   function b64(blob) {
     return new Promise(function (res, rej) { var r = new FileReader(); r.onload = function () { res(String(r.result).split(',')[1] || ''); }; r.onerror = function () { rej(r.error); }; r.readAsDataURL(blob); });
   }
-  var sending = false, sendWait = 5000, limitShown = {};
-  async function pump() {
-    if (sending) return; sending = true;
+  /* Send the waiting parts, up to 3 at the same time. After each one the server is asked to turn it into text straight away,
+     also while the recording is still going, so after Stop only the last part and the summary are left to do. */
+  var LANES = 3, lanes = 0, inHand = {}, limitShown = {};
+  function nextReady() { return Object.keys(ready).map(function (k) { return ready[k]; }).filter(function (x) { return !inHand[x.k]; }).sort(function (a, b) { return a.n - b.n; })[0]; }
+  function pump() { return loadReady().then(function () { var free = Object.keys(ready).length - Object.keys(inHand).length; while (lanes < LANES && free-- > 0) lane(); }); }
+  async function lane() {
+    var wait = 5000, x;
+    lanes++;
     try {
-      for (;;) {
-        var list = (await allParts()).filter(function (p) { return p.ready; }).sort(function (a, b) { return a.n - b.n; });
-        if (!list.length) break;
-        var p = list[0];
+      while ((x = nextReady())) {
+        inHand[x.k] = 1;
         try {
+          var p = await getPart(x.k); if (!p) { await delPart(x.k); continue; }
           var data = A.st.demo ? 'QUFBQQ==' : await b64(p.blob);   // sample mode keeps no audio
           await A.api('mtPart', {id: p.id, n: p.n, mime: p.mime, secs: p.secs, marks: p.marks, b64: data}, {quiet: true});
-          await delPart(p.k); sendWait = 5000;
+          await delPart(p.k); wait = 5000; kick(p.id);
         } catch (e) {
-          if (e.code === 'meeting_closed' || e.code === 'forbidden' || e.code === 'not_found' || e.code === 'file_type') { await delPart(p.k); continue; }
+          if (e.code === 'meeting_closed' || e.code === 'forbidden' || e.code === 'not_found' || e.code === 'file_type') { await delPart(x.k); continue; }
           // the team's daily AI minutes are used up: drop this part, stop the recording, say so once
-          if (e.code === 'minutes_limit') { await delPart(p.k); if (!limitShown[p.id]) { limitShown[p.id] = 1; A.showErr(e); } if (REC && REC.id === p.id) stopRec(); continue; }
-          await new Promise(function (r) { setTimeout(r, sendWait); }); sendWait = Math.min(sendWait * 2, 60000);
-        }
-        paintRec();
+          if (e.code === 'minutes_limit') { await delPart(x.k); if (!limitShown[x.id]) { limitShown[x.id] = 1; A.showErr(e); } if (REC && REC.id === x.id) stopRec(); continue; }
+          await new Promise(function (r) { setTimeout(r, wait); }); wait = Math.min(wait * 2, 60000);
+        } finally { delete inHand[x.k]; paintRec(); }
       }
-    } finally { sending = false; paintRec(); }
+    } finally { lanes--; paintRec(); }
   }
-  async function waitingCount() { return (await allParts()).filter(function (p) { return p.ready; }).length; }
+  function waiting() { return Object.keys(ready).length; }
+  /* Ask the server to carry on with a meeting (speech to text, then the summary). One request per meeting at a time; it is never waited for. */
+  var kicks = {}, onKick = null;
+  function kick(id) {
+    if (kicks[id]) { kicks[id].again = true; return kicks[id].p; }
+    var k = kicks[id] = {again: false};
+    k.p = A.api('mtProcess', {id: id}, {quiet: true}).catch(function () { return null; }).then(function (r) {
+      delete kicks[id];
+      if (r && onKick) onKick(id, r);
+      if (k.again && (!r || r.status === 'recording' || r.status === 'processing')) kick(id);
+      return r;
+    });
+    return k.p;
+  }
 
   /* ---------- people ---------- */
+  // Names are kept on the phone: the picker opens at once, and the list is brought up to date behind it.
+  var namesAt = 0;
   async function loadNames() {
-    if (names) return names;
-    try { names = (await A.api('mtNames', {}, {quiet: true})).people; } catch (e) { names = []; }
+    if (!names) { var c = lsGet('mm_names'); if (c && c.who === whoKey()) names = c.people; }
+    var fresh = Date.now() - namesAt < 60000 ? null : A.api('mtNames', {}, {quiet: true}).then(function (r) { names = r.people; namesAt = Date.now(); lsSet('mm_names', {who: whoKey(), people: names}); }, function () { names = names || []; });
+    if (!names) await fresh;
     return names;
   }
   function peoplePicker(chosen, prefix) {
@@ -133,6 +160,7 @@ var MINI = (function () {
       if (!other) { stream.getTracks().forEach(function (t) { t.stop(); }); open(); return; }
       try { r = await A.api('mtStart', Object.assign({different: true}, body), {quiet: true}); } catch (e) { stream.getTracks().forEach(function (t) { t.stop(); }); open(); A.showErr(e); return; }
     }
+    listAdd(r.meeting);
     lsSet(LS_REC, {id: r.meeting.id, title: r.meeting.title, n: 0, secs: 0});
     record(stream, r.meeting.id, r.meeting.title, 0, 0);
   }
@@ -275,16 +303,16 @@ var MINI = (function () {
       say('Starting…');
       var r;
       try { r = await A.api('mtStart', body); } catch (e) { A.showErr(e); open(); return; }
-      var id = r.meeting.id, made = [];
+      var id = r.meeting.id, made = []; listAdd(r.meeting);
       for (var i = 0; i < blobs.length; i++) {
         if (blobs.length > 3) say('Saving part ' + (i + 1) + ' of ' + blobs.length + ' on this phone…');
         await putPart({k: id + '-' + i, id: id, n: i, mime: blobs[i].mime, secs: blobs[i].secs, marks: [], blob: blobs[i].blob, ready: true, at: Date.now()});
         made.push(i);
-        if (i === 0) pump();   // start sending while the rest is being saved
+        pump();   // start sending while the rest is being saved
       }
       lsSet(LS_REC, {id: id, title: r.meeting.title, n: blobs.length, secs: total, stopped: true, made: made});
       pump();
-      await finish(id, blobs.length, total);
+      finish(id, blobs.length, total, r.meeting.title);
     } finally { uploading = false; }
   }
 
@@ -451,10 +479,10 @@ var MINI = (function () {
     document.getElementById('rec-stop').onclick = async function () { if (await A.confirmBox('Stop recording?', 'mini mini then writes the minutes. You can\'t add more to this recording afterwards.', 'Stop and write minutes')) stopRec(false); };
     paintRec();
   }
-  async function paintRec() {
+  function paintRec() {
     var t = document.getElementById('rec-time'); if (t && REC) t.textContent = mmss(elapsed());
-    var s = document.getElementById('rec-sent'), w = await waitingCount();
-    if (s) s.textContent = REC ? 'Part ' + (REC.n + 1) + ' · ' + (w ? w + ' part(s) waiting to send' : 'all earlier parts sent') : '';
+    var s = document.getElementById('rec-sent'), w = waiting();
+    if (s && REC) s.textContent = 'Part ' + (REC.n + 1) + ' · ' + (w ? w + ' part(s) waiting to send' : 'all earlier parts sent');
     var banner = document.getElementById('mm-wait'); if (banner) banner.textContent = w ? '⏳ ' + w + ' recording part(s) still sending. Keep the app open with internet.' : '';
   }
   async function stopRec(auto) {
@@ -468,15 +496,22 @@ var MINI = (function () {
     document.removeEventListener('visibilitychange', onVis); window.removeEventListener('beforeunload', onLeave);
     lsSet(LS_REC, {id: r.id, title: r.title, n: parts, secs: total, stopped: true});
     if (auto) A.toast('4 hours reached: recording stopped.');
-    await finish(r.id, parts, total);
+    finish(r.id, parts, total, r.title);
   }
-  async function finish(id, parts, secs) {
+  // The waiting screen shows at once; telling the server runs behind it.
+  async function finish(id, parts, secs, title) {
+    cache.list = cachedList();
+    if (cache.list) {   // the list already shows it as being written
+      var l = cache.list.meetings.slice(), at = l.map(function (m) { return m.id; }).indexOf(id);
+      if (at >= 0) { l[at] = Object.assign({}, l[at], {status: 'processing', secs: secs}); setList(Object.assign({}, cache.list, {meetings: l})); }
+    }
+    A.st.screen = 'meeting'; openTok = null;
+    waitScreen(id, {title: title || 'Meeting'});
     for (var i = 0; i < 20; i++) {
       try { await A.api('mtFinish', {id: id, parts: parts, secs: secs}, {quiet: true}); lsSet(LS_REC, null); break; }
       catch (e) { if (e.code === 'forbidden' || e.code === 'not_found') { lsSet(LS_REC, null); break; } A.toast('No internet. Trying again…', true); await new Promise(function (r) { setTimeout(r, 5000); }); }
     }
-    cache.list = null;
-    openMeeting(id, true);
+    kick(id);
   }
 
   /* the app was closed during a recording: carry on, or finish it */
@@ -488,7 +523,7 @@ var MINI = (function () {
     }
     pump();
     if (!r || REC) return;
-    if (r.stopped) { finish(r.id, r.n, r.secs); return; }
+    if (r.stopped) { finish(r.id, r.n, r.secs, r.title); return; }
     var made = r.made || [], last = (await allParts()).filter(function (p) { return p.id === r.id && p.n === r.n; })[0];
     var secs = r.secs + (last ? last.secs : 0);
     var go = await A.confirmBox('Recording was interrupted', 'The app closed while recording "' + esc(r.title) + '" (about ' + mmss(secs) + ' kept). Carry on recording the same meeting?<br><br>Tap <b>Cancel</b> to stop here: mini mini then writes the minutes from what was kept.', 'Carry on recording');
@@ -497,7 +532,7 @@ var MINI = (function () {
       catch (e) { A.toast('No microphone access.', true); }
     }
     lsSet(LS_REC, Object.assign(r, {stopped: true, n: made.length, secs: secs}));
-    finish(r.id, made.length, secs);
+    finish(r.id, made.length, secs, r.title);
   }
 
   /* ---------- meetings screen ---------- */
@@ -602,6 +637,7 @@ var MINI = (function () {
   async function refresh() {
     var r;
     try { r = await A.api('mtList', {}, {quiet: true}); } catch (e) { if (!cachedList()) A.showErr(e); return; }
+    if (pendingMt) { drive(); return; }   // a change is still being saved: what is on screen is newer
     var same = JSON.stringify(r) === JSON.stringify(cache.list);
     setList(r);
     if (!same) repaint();
@@ -614,12 +650,11 @@ var MINI = (function () {
     var me = driving = {};
     try {
       while (driving === me && A.st.screen === 'meetings') {
-        var todo = ((cache.list && cache.list.meetings) || []).filter(function (m) { return m.manage && m.status === 'processing'; });
+        var todo = ((cache.list && cache.list.meetings) || []).filter(function (m) { return m.manage && m.status === 'processing'; }).slice(0, 4);
         if (!todo.length) break;
-        var changed = false;
-        for (var i = 0; i < todo.length; i++) { try { var p = await A.api('mtProcess', {id: todo[i].id}, {quiet: true}); if (p.status !== 'processing') changed = true; } catch (e) {} }
-        if (changed && driving === me) { driving = null; refresh(); return; }
-        await new Promise(function (r) { setTimeout(r, 6000); });
+        var res = await Promise.all(todo.map(function (m) { return kick(m.id); }));
+        if (driving === me && res.some(function (p) { return p && p.status !== 'processing'; })) { driving = null; refresh(); return; }
+        await new Promise(function (r) { setTimeout(r, 5000); });
       }
     } finally { if (driving === me) driving = null; }
   }
@@ -639,18 +674,38 @@ var MINI = (function () {
     if (!list.length) return '<div class="panel empty">Nothing yet.</div>';
     return '<div class="panel">' + list.map(function (t) {
       var c = t.kind === 'comment';
-      return '<label class="check"' + (t.done ? ' style="opacity:.6"' : '') + '>' + (c ? '<span>💬</span>' : '<input type="checkbox" data-tick="' + esc(t.id) + '"' + (t.done ? ' checked' : '') + '>') +
+      return '<label class="check"' + (t.done ? ' style="opacity:.6"' : '') + '>' + (c ? '<span>💬</span>' : '<input type="checkbox" data-tick="' + esc(t.id) + '"' + (t.done ? ' checked' : '') + (t.id ? '' : ' disabled') + '>') +
         '<span style="flex:1"><span class="note">' + KINDN[t.kind] + (withMeeting && t.meeting ? ' · ' + esc(t.meeting) : '') + (t.due ? ' · due ' + esc(t.due) : '') + '</span><br>' +
         (t.done ? '<s>' + esc(t.text) + '</s>' : esc(t.text)) + '</span></label>';
     }).join('') + '</div>';
   }
   function bindTicks(el) {
     el.querySelectorAll('[data-tick]').forEach(function (c) {
-      c.onchange = async function () {
-        try { await A.api('mtTick', {taskId: c.dataset.tick, done: c.checked}, {quiet: true}); A.toast(c.checked ? '✅ Done' : 'Marked not done'); }
-        catch (e) { c.checked = !c.checked; A.showErr(e); }
+      c.onchange = function () {
+        var id = c.dataset.tick, done = c.checked;
+        markTick(id, done);
+        A.toast(done ? '✅ Done' : 'Marked not done');
+        later('tick:' + id, 'mtTick', {taskId: id, done: done}).catch(function (e) { markTick(id, !done); if (c.checked === done) c.checked = !done; A.toast('Not saved. ' + (A.ERR[e.code] || 'Please try again.'), true); });
       };
     });
+  }
+
+  // the tick is also put into what this phone remembers, so it is right when the screen opens again
+  function markTick(id, done) {
+    function set(t) { return t.id === id ? Object.assign({}, t, {done: done}) : t; }
+    var l = cachedList(); if (l && l.myTasks) setList(Object.assign({}, l, {myTasks: l.myTasks.map(set)}));
+    Object.keys(det).forEach(function (k) { if ((det[k].tasks || []).some(function (t) { return t.id === id; })) detSet(k, Object.assign({}, det[k], {tasks: det[k].tasks.map(set)})); });
+  }
+  /* Save behind the screen. Changes to the same thing go one after the other, in order; a lost connection is tried twice more. */
+  var chains = {}, pendingMt = 0;
+  function later(key, op, body) {
+    pendingMt++; A.saving(1);
+    function send(left) { return A.api(op, body, {quiet: true}).catch(function (e) { if (e.code !== 'network' || !left) throw e; return new Promise(function (r) { setTimeout(r, 3000); }).then(function () { return send(left - 1); }); }); }
+    var p = (chains[key] || Promise.resolve()).catch(function () {}).then(function () { return send(2); });
+    chains[key] = p;
+    function end() { pendingMt--; A.saving(-1); if (chains[key] === p) delete chains[key]; }
+    p.then(end, end);
+    return p;
   }
 
   /* ---------- one meeting ---------- */
@@ -693,31 +748,45 @@ var MINI = (function () {
         '<div class="wrap"><div class="panel empty"><div class="spin" style="margin:0 auto 8px"></div>Opening…</div></div>';
       document.getElementById('back').onclick = function () { openTok = null; open(); };
     }
+    if (pendingMt && had) return;   // a change to it is still being saved: what is on screen is newer
     try { r = await A.api('mtGet', {id: id}, {quiet: true}); }
     catch (e) { if (tok !== openTok) return; if (e.code === 'not_found' || e.code === 'forbidden') detDrop(id); if (!had || e.code === 'not_found' || e.code === 'forbidden') { A.showErr(e); open(); } return; }
+    if (pendingMt && had) return;
     detSet(id, r);
     if (tok !== openTok || A.st.screen !== 'meeting') return;
     if (!had || (!touched && JSON.stringify(r) !== JSON.stringify(had))) { polling = null; showMeeting(id, r, watch); }
   }
   ['input', 'pointerdown', 'keydown'].forEach(function (ev) { document.addEventListener(ev, function () { touched = true; }, true); });
 
+  var retrying = null;   // "Try again" still on its way to the server
   async function waitScreen(id, m) {
     document.getElementById('app').innerHTML = A.topBar(m.title, 'mini mini', '<button class="icon" id="back">←</button>', '') +
       '<div class="wrap"><div class="recbox"><div class="spin" style="margin:0 auto 12px"></div><b id="wt-h">mini mini is writing the minutes…</b><div class="note" id="wt-n" style="margin-top:6px"></div><div id="mm-wait" class="note"></div></div>' +
       '<div class="panel note" id="wt-safe" style="margin-top:14px"></div>' +
-      '<p class="note">The minutes are written on the server (about 1 minute for every 10 minutes recorded). The meeting shows <b>✍️ Writing minutes…</b> in Meetings, then <b>👀 Ready to check</b>.</p></div>';
-    function safe() { waitingCount().then(function (w) { var e = document.getElementById('wt-safe'); if (e) e.innerHTML = w ? '⏳ <b>Stay in the app a little longer:</b> ' + w + ' part(s) of the recording are still being sent from this phone. If you leave now nothing is lost, but sending only carries on when you open the app again.' : '✅ <b>The recording is saved.</b> You can leave the app, reply WhatsApp or use the phone for other things. The minutes carry on being written, and are here when you come back.'; }); }
+      '<p class="note">mini mini already turned most of the meeting into text while you were recording, so this usually takes about a minute. An uploaded recording takes longer: about 1 to 2 minutes for each hour, after it has been sent. The meeting shows <b>✍️ Writing minutes…</b> in Meetings, then <b>👀 Ready to check</b>.</p></div>';
+    function safe() { var w = waiting(), e = document.getElementById('wt-safe'), t = w ? '⏳ <b>Stay in the app a little longer:</b> ' + w + ' part(s) of the recording are still being sent from this phone. If you leave now nothing is lost, but sending only carries on when you open the app again.' : lsGet(LS_REC) ? '⏳ <b>Saving…</b> Stay in the app for a few more seconds.' : '✅ <b>The recording is saved.</b> You can leave the app, reply WhatsApp or use the phone for other things. The minutes carry on being written, and are here when you come back.'; if (e && e.dataset.t !== t) { e.dataset.t = t; e.innerHTML = t; } }
     safe();
     document.getElementById('back').onclick = function () { polling = null; open(); };
-    var me = polling = {};
-    while (polling === me && A.st.screen === 'meeting') {
-      var p;
-      try { p = await A.api('mtProcess', {id: id}, {quiet: true}); } catch (e) { var n0 = document.getElementById('wt-n'); if (n0) n0.textContent = 'Waiting for the server… (' + (A.ERR[e.code] || e.code) + ')'; await new Promise(function (r) { setTimeout(r, 8000); }); continue; }
-      var n = document.getElementById('wt-n'); safe();
-      if (n) n.textContent = p.got < p.expected ? 'Receiving the recording: ' + p.got + ' of ' + p.expected + ' parts' : p.done < p.expected ? 'Turning speech into text: ' + p.done + ' of ' + p.expected + ' parts' : 'Writing the summary…';
-      if (p.err && n) n.textContent += ' · retrying (' + p.err + ')';
-      if (p.status !== 'processing' && p.status !== 'recording') { polling = null; openMeeting(id); return; }
-      await new Promise(function (r) { setTimeout(r, 4000); });
+    var me = polling = {}, wake = null;
+    function mine() { return polling === me && A.st.screen === 'meeting'; }
+    function rest(ms) { return new Promise(function (r) { wake = r; setTimeout(r, ms); }); }
+    function over(p) { return p && p.status !== 'processing' && p.status !== 'recording'; }
+    function done(p) {   // the finished minutes usually come with the answer: show them straight away
+      polling = null; onKick = null;
+      if (p.detail) { detSet(id, p.detail); touched = false; openTok = null; showMeeting(id, p.detail); } else openMeeting(id);
+    }
+    onKick = function (kid, p) { if (kid !== id || !mine()) return; if (over(p)) done(p); else if (wake) wake(); };
+    if (retrying) { await retrying; retrying = null; }
+    while (mine()) {
+      var p, n = document.getElementById('wt-n');
+      try { p = await A.api('mtProgress', {id: id}, {quiet: true}); }
+      catch (e) { if (!mine()) return; if (e.code === 'not_found' || e.code === 'forbidden') { polling = null; A.showErr(e); open(); return; } if (n) n.textContent = 'Waiting for the server… (' + (A.ERR[e.code] || e.code) + ')'; await rest(6000); continue; }
+      if (!mine()) return;
+      if (over(p)) { done(p); return; }
+      safe();
+      if (n) n.textContent = p.status === 'recording' ? 'Saving the recording…' : (p.got < p.expected ? 'Receiving the recording: ' + p.got + ' of ' + p.expected + ' parts' : p.done < p.expected ? 'Turning speech into text: ' + p.done + ' of ' + p.expected + ' parts' : 'Writing the summary…') + (p.err ? ' · retrying (' + p.err + ')' : '');
+      if (p.status === 'processing' && !p.working && !kicks[id]) kick(id);
+      await rest(2500);
     }
   }
 
@@ -738,7 +807,15 @@ var MINI = (function () {
       '<label class="check" style="border:0"><input type="checkbox" class="p-share"' + (p.share ? ' checked' : '') + '> Let this agent see the comments (otherwise only you see them)</label></div>';
   }
 
+  function listAdd(m) {   // a meeting just started: in the list at once
+    var l = cachedList(); if (l && l.meetings && !l.meetings.some(function (x) { return x.id === m.id; })) setList(Object.assign({}, l, {meetings: [Object.assign({}, m, {manage: true, tasksTotal: 0, tasksDone: 0, headline: ''})].concat(l.meetings)}));
+  }
+  function listStatus(id, status, m) {
+    var l = cachedList(); if (!l) return;
+    setList(Object.assign({}, l, {meetings: l.meetings.map(function (x) { return x.id === id ? Object.assign({}, x, m || {}, {status: status}) : x; })}));
+  }
   function reviewScreen(r) {
+    A.st.mt = r.meeting.id;
     var m = r.meeting, s = r.summary || {summary: [], decisions: [], people: [], mini: [], next: {}, unclear: []};
     s.people = s.people || []; s.next = s.next || {};
     function paint() {
@@ -782,12 +859,31 @@ var MINI = (function () {
       s.people.forEach(function (p) { if (p.agentId && !ppl.some(function (x) { return x.id === p.agentId; })) ppl.push({id: p.agentId, name: p.name}); });
       return {id: m.id, title: m.title, summary: s, people: ppl};
     }
+    // Put what is on screen into the phone's copy (status: review or approved), so every screen shows it at once.
+    function keep(status, next) {
+      m.status = status; r.summary = s;
+      var d = Object.assign({}, r, {summary: JSON.parse(JSON.stringify(s)), meeting: Object.assign({}, m, next !== undefined ? {next: next} : {})});
+      if (status === 'approved' && next !== undefined) {
+        d.tasks = [];
+        s.people.forEach(function (p) {
+          if (!p.agentId) return;
+          function add(kind, text, due) { d.tasks.push({id: '', meetingId: m.id, meeting: m.title, agentId: p.agentId, agentName: p.name, kind: kind, text: text, due: due || '', done: false}); }
+          p.tasks.forEach(function (x) { add('task', x.what, x.due); }); p.homework.forEach(function (x) { add('homework', x.what, x.due); }); p.comments.forEach(function (x) { add('comment', x); });
+        });
+      }
+      detSet(m.id, d); listStatus(m.id, status, d.meeting);
+      return d;
+    }
     function bind() {
       var el = document.getElementById('app');
       el.querySelector('#back').onclick = function () { A.st.editMt = ''; open(); };
       el.querySelectorAll('[data-rm]').forEach(function (b) { b.onclick = function () { collect(); s.people.splice(+b.dataset.rm, 1); paint(); }; });
       el.querySelector('#rv-addp').onclick = function () { collect(); s.people.push({name: '', agentId: '', tasks: [], homework: [], comments: [], share: false}); paint(); };
-      el.querySelector('#rv-save').onclick = async function () { collect(); try { await A.api('mtDraft', body()); A.toast('Draft saved'); } catch (e) { A.showErr(e); } };
+      el.querySelector('#rv-save').onclick = function () {
+        collect(); var b = JSON.parse(JSON.stringify(body()));
+        keep('review'); A.toast('Draft saved');
+        later('mt:' + m.id, 'mtDraft', b).catch(function (e) { A.toast('The draft did not save. ' + (A.ERR[e.code] || 'Please tap Save draft again.'), true); });
+      };
       el.querySelector('#rv-ok').onclick = async function () {
         collect();
         var go = s.people.filter(function (p) { return p.agentId && (p.tasks.length || p.homework.length || p.comments.length); });
@@ -799,20 +895,31 @@ var MINI = (function () {
           (s.people.some(function (p) { return p.comments.length && !p.share; }) ? '<br>Comments without the tick stay private to you.' : '') +
           (setNext ? '<br><br>📅 Next meeting ' + esc(s.next.date + ' ' + (s.next.time || '')) + ' goes into connected REDEFINE Calendars.' : '');
         if (!(await A.confirmBox('Approve and send?', text, 'Approve and send'))) return;
-        try {
-          var res = await A.api('mtApprove', Object.assign(body(), {confirm: true, skipUnmatched: true, setNext: !!setNext, nextTitle: el.querySelector('#rv-nn').value.trim()}));
-          A.st.editMt = ''; A.toast('✅ Sent to ' + res.sentTo + ' people (' + res.items + ' items)'); openMeeting(m.id);
-        } catch (e) { A.showErr(e); }
+        // the sent minutes show at once; "Sent" is only said when the server has really done it
+        var b = JSON.parse(JSON.stringify(Object.assign(body(), {confirm: true, skipUnmatched: true, setNext: !!setNext, nextTitle: el.querySelector('#rv-nn').value.trim()})));
+        var was = m.status, shown = keep('approved', setNext ? {date: s.next.date, time: s.next.time, title: b.nextTitle || m.title, note: s.next.note} : null);
+        A.st.editMt = ''; openTok = null; polling = null; touched = false; viewScreen(shown); window.scrollTo(0, 0); A.toast('Sending…');
+        later('mt:' + m.id, 'mtApprove', b).then(function (res) {
+          A.toast('✅ Sent to ' + res.sentTo + ' people (' + res.items + ' items)');
+          if (res.detail) { detSet(m.id, res.detail); listStatus(m.id, 'approved', res.detail.meeting); if (A.st.screen === 'meeting' && A.st.mt === m.id) viewScreen(res.detail); }
+        }, function (e) {
+          keep(was); A.toast('Not sent. ' + (A.ERR[e.code] || 'Please try again.'), true);
+          if (A.st.screen === 'meeting' && A.st.mt === m.id) { if (was === 'approved') A.st.editMt = m.id; reviewScreen(r); } else repaint();
+        });
       };
       el.querySelector('#rv-del').onclick = async function () {
         if (!(await A.confirmBox('Delete this meeting?', 'The recording, the transcript, the minutes and every task sent from it are deleted. This cannot be undone.', 'Delete', true, 'DELETE'))) return;
-        try { await A.api('mtDelete', {id: m.id, confirm: true}); A.toast('Meeting deleted'); detDrop(m.id); if (cache.list) setList(Object.assign({}, cache.list, {meetings: cache.list.meetings.filter(function (x) { return x.id !== m.id; })})); open(); } catch (e) { A.showErr(e); }
+        var old = cachedList(), d = detGet(m.id);
+        detDrop(m.id); if (old) setList(Object.assign({}, old, {meetings: old.meetings.filter(function (x) { return x.id !== m.id; })}));
+        var gone = later('mt:' + m.id, 'mtDelete', {id: m.id, confirm: true}); open(); A.toast('Meeting deleted');
+        gone.catch(function (e) { if (d) detSet(m.id, d); if (old) setList(old); repaint(); A.toast('Not deleted. ' + (A.ERR[e.code] || 'Please try again.'), true); });
       };
     }
     paint();
   }
 
   function viewScreen(r) {
+    A.st.mt = r.meeting.id;
     var m = r.meeting, s = r.summary || {}, nx = m.next || null, li = function (a) { return a && a.length ? '<ul style="margin:4px 0 0 18px;padding:0">' + a.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul>' : '<div class="note">—</div>'; };
     var byAgent = {};
     (r.tasks || []).forEach(function (t) { (byAgent[t.agentId] = byAgent[t.agentId] || {name: t.agentName || '', list: []}).list.push(t); });
@@ -832,26 +939,31 @@ var MINI = (function () {
     document.getElementById('back').onclick = open;
     bindTicks(document.getElementById('app'));
     var ed = document.getElementById('mt-edit'); if (ed) ed.onclick = function () { A.st.editMt = m.id; openMeeting(m.id, false, true); };
-    var rt = document.getElementById('mt-retry'); if (rt) rt.onclick = async function () { try { await A.api('mtRetry', {id: m.id}); openMeeting(m.id, true); } catch (e) { A.showErr(e); } };
+    var rt = document.getElementById('mt-retry'); if (rt) rt.onclick = function () { openTok = null; var go = A.api('mtRetry', {id: m.id}, {quiet: true}); detDrop(m.id); retrying = go.catch(function (e) { A.showErr(e); }); waitScreen(m.id, m); };
   }
 
   /* a small card for the home screens: the way in, plus what is waiting */
   function homeCard() {
     return '<div class="panel mtcard" style="margin-bottom:12px;display:flex;gap:10px;align-items:center"><span style="font-size:26px">🎙</span><div style="flex:1"><b>Meetings · mini mini</b><div class="note" id="mt-home-n">Record a meeting, get the minutes and everyone\'s tasks.</div></div><button class="btn gold small" id="mt-home">Open</button></div>';
   }
+  var homeAt = 0, homeWho = '';
   function bindHome() {
     var b = document.getElementById('mt-home'); if (!b) return;
     b.onclick = open;
-    var n = document.getElementById('mt-home-n');
-    A.api('mtList', {}, {quiet: true}).then(function (r) {
+    function say(r) {
+      var n = document.getElementById('mt-home-n'); if (!n || !r) return;
       var check = r.meetings.filter(function (m) { return m.manage && m.status === 'review'; }).length;
       var todo = (r.myTasks || []).filter(function (t) { return !t.done && t.kind !== 'comment'; }).length;
       var writing = r.meetings.filter(function (m) { return m.manage && m.status === 'processing'; }).length;
-      setList(r);
       var msg = [writing ? '✍️ ' + writing + ' being written' : '', check ? '👀 ' + check + ' to check' : '', todo ? '📋 ' + todo + ' task(s) to do' : ''].filter(Boolean).join(' · ');
-      if (n && msg) n.innerHTML = '<b>' + esc(msg) + '</b>';
-    }, function () {});
+      if (msg) n.innerHTML = '<b>' + esc(msg) + '</b>'; else n.textContent = 'Record a meeting, get the minutes and everyone\'s tasks.';
+    }
+    say(cachedList());   // at once, then brought up to date (not again and again while the home screen is redrawn)
+    if (Date.now() - homeAt < 20000 && homeWho === whoKey()) return;
+    homeAt = Date.now(); homeWho = whoKey();
+    A.api('mtList', {}, {quiet: true}).then(function (r) { if (pendingMt || homeWho !== whoKey()) return; setList(r); say(r); }, function () { homeAt = 0; });
   }
 
-  return {init: function (app) { A = app; setTimeout(resumeCheck, 800); document.addEventListener('visibilitychange', onBack); }, open: open, startSheet: startSheet, homeCard: homeCard, bindHome: bindHome, recording: function () { return !!REC; }};
+  return {forget: function () { cache = {list: null}; det = {}; names = null; namesAt = 0; homeAt = 0; ['mm_list', 'mm_det', 'mm_names'].forEach(function (k) { lsSet(k, null); }); },
+    init: function (app) { A = app; setTimeout(resumeCheck, 800); document.addEventListener('visibilitychange', onBack); }, open: open, startSheet: startSheet, homeCard: homeCard, bindHome: bindHome, recording: function () { return !!REC; }, busy: function () { return !!REC || uploading || !!waiting() || !!lsGet(LS_REC); }};
 })();

@@ -250,7 +250,15 @@ var CORE = (function () {
     if (q.op === 'calFeed') return calFeed(q, store);   // REDEFINE Calendar collects with a personal link code
     var me = who(q, store);
     if (minutesMod && minutesMod.OPS[q.op]) { if (me.agent) cleanAgent(me.agent); return minutesMod.handle(q, store, me); }   // mini mini meeting minutes (minutes.js)
-    if (q.op === 'login') return me.role === 'leader' ? {role: 'leader'} : {role: 'agent', agent: publicAgent(me.agent)};
+    if (q.op === 'login') {
+      var lr = me.role === 'leader' ? {role: 'leader'} : {role: 'agent', agent: publicAgent(me.agent)};
+      if (q.full === true) lr.data = me.role === 'leader' ? board(store) : me.agent.kind === 'introducer' ? team(store, cleanAgent(me.agent)) : mine(store, cleanAgent(me.agent));   // the first screen in the same answer
+      return lr;
+    }
+    // Reading the boards changes nothing, so it does not wait for someone else's save.
+    if (q.op === 'board' && me.role === 'leader') return board(store);
+    if (q.op === 'mine' && me.role === 'agent' && me.agent.kind !== 'introducer') return mine(store, cleanAgent(me.agent));
+    if (q.op === 'team' && me.role === 'agent') return team(store, cleanAgent(me.agent));
     return store.withLock(function () {
       if (me.role === 'agent') return agentOp(q, store, cleanAgent(me.agent));
       return leaderOp(q, store);

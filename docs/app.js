@@ -81,19 +81,32 @@
 
   /* Show a change straight away, save it in the background, and undo it on screen if the save fails.
      change(): edits st.data and returns nothing; send: [op, body]. */
-  var pendingSaves = 0;
-  function instant(change, op, body, okMsg) {
-    var backup = JSON.parse(JSON.stringify(st.data));
+  var pendingSaves = 0, saveSeq = 0, saveChains = {};
+  function saving(n) { pendingSaves += n; if (n > 0) saveSeq++; else if (!pendingSaves && refreshLater) { refreshLater = false; refresh(); } }
+  window.addEventListener('beforeunload', function (e) { if (pendingSaves && !st.demo) { e.preventDefault(); e.returnValue = ''; } });   // still saving: the browser asks before closing
+  /* opts.done(answer): put the server's own version in (ids, dates); opts.fail(): after an undo; opts.refresh: read everything again afterwards.
+     Saves to the same thing go one after the other, so quick taps arrive in the right order. */
+  function instant(change, op, body, okMsg, opts) {
+    opts = opts || {};
+    var backup = JSON.parse(JSON.stringify(st.data)), s0 = st, v0 = viewOp(), key = op + '|' + (body.agentId || body.id || '') + '|' + (body.itemId || body.wk || '');
     change(); rerender();
     if (okMsg) toast(okMsg);
-    pendingSaves++;
-    return api(op, body, {quiet: true}).then(function () { pendingSaves--; return true; }, function (e) {
-      pendingSaves--;
-      st.data = backup; rerender();
-      toast('Not saved. ' + (ERR[e.code] || ('Please try again (' + (e.code || e.message) + ').')), true);
+    saving(1);
+    var p = (saveChains[key] || Promise.resolve()).then(function () { return api(op, body, {quiet: true}); });
+    var end = saveChains[key] = p.then(function (r) {
+      if (st === s0) { if (opts.done && viewOp() === v0) { opts.done(r); rerender(true); saveHome(); } if (opts.refresh) refreshLater = true; }
+      return true;
+    }, function (e) {
+      if (st === s0) { views[v0] = backup; if (viewOp() === v0) st.data = backup; refreshLater = true; rerender(); if (opts.fail) opts.fail(e); toast('Not saved. ' + (ERR[e.code] || ('Please try again (' + (e.code || e.message) + ').')), true); }
       return false;
-    });
+    }).then(function (ok) { if (saveChains[key] === end) delete saveChains[key]; saving(-1); return ok; });
+    return end;
   }
+  function putProgress(p) {   // one homework row into what is on screen
+    var l = st.data.progress = st.data.progress || [], i = l.findIndex(function (x) { return x.agentId === p.agentId && x.itemId === p.itemId; });
+    if (i < 0) l.push(p); else l[i] = p;
+  }
+  function putAgent(a) { if (!a) return; var l = agents(), i = l.findIndex(function (x) { return x.id === a.id; }); if (i < 0) l.push(a); else l[i] = Object.assign({}, l[i], a); }
   function showErr(e) { toast(ERR[e.code] || ('Something went wrong (' + (e.code || e.message) + ').'), true); }
 
   /* ---------- modal helpers ---------- */
@@ -158,15 +171,13 @@
   document.addEventListener('touchend', sheetSwipeEnd); document.addEventListener('touchcancel', sheetSwipeEnd);
   document.addEventListener('input', function (ev) { var sh = ev.target.closest && ev.target.closest('.scrim > .sheet'); if (sh && /INPUT|TEXTAREA/.test(ev.target.tagName) && ev.target.type !== 'checkbox' && ev.target.type !== 'radio') sh.classList.add('dirty'); });
   document.addEventListener('touchstart', function () {}, {passive: true});   // lets iPhone show :active (the press-down look)
-  /* screens slide like iPhone: push in from the right, back to the left, fade between sibling views (View Transitions; else instant) */
+  /* screens slide like iPhone: push in from the right, back from the left, fade between sibling views. The new screen is drawn first, so nothing waits for the movement. */
+  var navT = 0;
   function motion(kind, fn) {
-    if (!document.startViewTransition || reducedMotion() || document.hidden) return fn();
-    var de = document.documentElement; de.dataset.nav = kind;
-    try {
-      var vt = document.startViewTransition(function () { fn(); });
-      vt.ready.catch(function () {}); vt.updateCallbackDone.catch(function () {});
-      vt.finished.then(function () { if (de.dataset.nav === kind) delete de.dataset.nav; }, function () { delete de.dataset.nav; });
-    } catch (e) { delete de.dataset.nav; fn(); }
+    fn();
+    if (reducedMotion() || document.hidden) return;
+    $app.classList.remove('nav-push', 'nav-back', 'nav-fade'); void $app.offsetWidth; $app.classList.add('nav-' + kind);
+    clearTimeout(navT); navT = setTimeout(function () { $app.classList.remove('nav-push', 'nav-back', 'nav-fade'); }, 320);
   }
   /* the gold pill of the My 90 Days / My recruits switch slides to the chosen side */
   var PILL = null;
@@ -423,17 +434,19 @@
     });
   }
 
-  async function signIn(code, demo) {
+  async function signIn(code, demo, fromPhone) {
     if (!code) { renderLogin('Enter your code.'); return; }
     if (!demo && !API) { renderLogin('The team server is not connected yet. Tap "Try the sample".'); return; }
     st.demo = !!demo; st.code = /^[a-z0-9]{8}$/i.test(code) ? code.toUpperCase() : code;
     try {
-      var r = await api('login');
+      if (fromPhone && openSaved()) return;
+      var r = await api('login', {full: true});
       st.role = r.role;
       ls('ks_code', st.code); ls('ks_demo', st.demo ? '1' : '0');
-      if (r.role === 'leader') { st.view = 'team'; await loadBoard(); goTeam(); }
-      else if (r.agent.kind === 'introducer') { st.me = r.agent; st.view = 'team'; await loadTeam(); goTeam(); }
-      else { st.view = 'mine'; await loadMine(); goAgent(r.agent.id); }
+      if (r.agent) st.me = r.agent;
+      st.view = r.role === 'leader' || r.agent.kind === 'introducer' ? 'team' : 'mine';
+      use(r.data || await api(viewOp(), {}));   // r.data: the first screen comes with the sign-in
+      home(); warm();
     } catch (e) {
       ls('ks_code', null);
       renderLogin(ERR[e.code] || 'Sign-in failed.', 'code');
@@ -442,28 +455,76 @@
   function signOut() {
     if (MINI.recording()) { toast('Stop the recording first.', true); return; }
     var rt = rlStored(); if (rt && LOGIN) { rlPost('/api/logout', {token: rt}); ls('rl.token', null); ls('rl.agent', null); }
-    ls('ks_code', null); ls('mm_list', null); ls('mm_det', null); st = {demo: false, code: '', role: '', data: null, view: 'mine', me: null, teamSize: 0}; if (window.APP) window.APP.st = st; renderLogin();
+    ls('ks_code', null); ls('ks_home', null); MINI.forget(); views = {}; fetching++; st = {demo: false, code: '', role: '', data: null, view: 'mine', me: null, teamSize: 0}; if (window.APP) window.APP.st = st; renderLogin();
   }
 
-  async function loadBoard() { st.data = await api('board'); }
-  async function loadMine() {
-    var r = await api('mine');
-    r.agents = [Object.assign({}, r.agent, {active: true})];
-    st.me = r.agent; st.teamSize = r.teamSize || 0;
-    st.data = r;
+  /* ---------- the data on screen ----------
+     views keeps each side (my board / my recruits) so switching is instant. The last home screen is also kept on the phone
+     (without anyone's sign-in code), so the app opens with it at once and is brought up to date behind it. */
+  var views = {}, fetching = 0, refreshLater = false;
+  function viewOp() { return isGM() ? 'board' : st.view === 'team' ? 'team' : 'mine'; }
+  function use(r) {
+    if (viewOp() === 'mine') { r.agents = [Object.assign({}, r.agent, {active: true})]; st.me = r.agent; st.teamSize = r.teamSize || 0; }
+    else if (viewOp() === 'team') { st.me = r.me; st.teamSize = r.agents.length; }
+    st.data = views[viewOp()] = r;
+    saveHome();
   }
-  async function loadTeam() { var r = await api('team'); st.me = r.me; st.teamSize = r.agents.length; st.data = r; }
+  var homeT = 0;
+  function saveHome() {
+    clearTimeout(homeT);
+    homeT = setTimeout(function () {
+      if (!st.data || !ls('ks_code') || pendingSaves) return;
+      var c = {role: st.role, view: st.view, me: st.me, teamSize: st.teamSize, demo: st.demo, data: st.data};
+      var s = JSON.stringify(c, function (k, v) { return k === 'code' || k === 'calCode' || k === 'calCodeGM' || k === 'teamCode' ? undefined : v; });
+      if (s.length > 1500000 || ls('ks_home', s) === null) ls('ks_home', null);   // too big: do without, the recording's own notes need the room
+    }, 1200);
+  }
+  function openSaved() {   // true: the saved home screen is showing, and the fresh one is on its way
+    var c; try { c = JSON.parse(ls('ks_home') || 'null'); } catch (e) { c = null; }
+    if (!c || !c.data || !c.data.agents || !!c.demo !== st.demo) return false;
+    st.role = c.role; st.view = c.view; st.me = c.me; st.teamSize = c.teamSize || 0; st.data = c.data; st.saved = true;
+    try { home(); } catch (e) { ls('ks_home', null); st.role = ''; st.data = null; st.saved = false; return false; }
+    refresh().then(warm);
+    return true;
+  }
+  // an agent's other side is fetched quietly, so the first switch is instant too
+  function warm() {
+    if (isGM() || !st.me || st.saved) return;
+    var other = st.view === 'team' ? (st.me.kind === 'introducer' ? '' : 'mine') : st.teamSize ? 'team' : '', s0 = st;
+    if (other && !views[other]) setTimeout(function () { if (st === s0) api(other, {}, {quiet: true}).then(function (r) { if (st === s0 && !views[other]) { if (other === 'mine') r.agents = [Object.assign({}, r.agent, {active: true})]; views[other] = r; } }, function () {}); }, 1500);
+  }
   // an agent switching between their own board and their recruits
-  async function goMyTeam() { st.view = 'team'; try { await loadTeam(); } catch (e) { showErr(e); st.view = 'mine'; return; } motion('fade', goTeam); }
-  async function goMine() { st.view = 'mine'; try { await loadMine(); } catch (e) { showErr(e); return; } motion('fade', function () { goAgent(st.me.id); }); }
-  async function refresh() {
-    var keepAppts = pendingSaves ? st.data && st.data.appts : null;   // an appointment still saving: keep what is on screen
-    try { if (isGM()) await loadBoard(); else if (st.view === 'team') await loadTeam(); else await loadMine(); }
-    catch (e) { showErr(e); }
-    if (keepAppts && pendingSaves && st.data) st.data.appts = keepAppts;
-    rerender();
+  async function swap(view, draw) {
+    var from = st.view, had;
+    st.view = view; had = views[viewOp()];
+    if (had) { st.data = had; motion('fade', draw); refresh(); return; }
+    var my = ++fetching;
+    try { var r = await api(viewOp()); if (my !== fetching) return; use(r); } catch (e) { showErr(e); st.view = from; return; }
+    motion('fade', draw);
   }
-  function rerender() {
+  function goMyTeam() { return swap('team', goTeam); }
+  function goMine() { return swap('mine', function () { goAgent(st.me.id); }); }
+  /* Read everything again behind the screen. Only the newest answer counts, and never one that was read before a change made here. */
+  async function refresh(loud) {
+    var my = ++fetching, s0 = st, view = st.view, seq = saveSeq, r;
+    if (pendingSaves) { refreshLater = true; return; }
+    try { r = await api(viewOp(), {}, {quiet: !loud}); }
+    catch (e) {
+      if (my !== fetching || st !== s0) return;
+      if (st.saved && e.code !== 'network' && e.code !== 'server_error') { st.saved = false; ls('ks_home', null); st.data = null; signIn(st.code, st.demo); return; }   // the account changed: sign in properly
+      if (st.saved && e.code === 'network') { toast('No internet. Showing what this phone saw last.', true); return; }
+      showErr(e); return;
+    }
+    if (my !== fetching || st !== s0 || st.view !== view) return;
+    if (pendingSaves) { refreshLater = true; return; }
+    if (seq !== saveSeq) return refresh();
+    var first = st.saved, was = first ? '' : JSON.stringify(st.data); st.saved = false;
+    use(r);
+    if (JSON.stringify(st.data) !== was) rerender(true);
+  }
+  // behind: nobody asked for this redraw, so it never interrupts someone typing on the page (the next redraw shows it)
+  function rerender(behind) {
+    if (behind) { var f = document.activeElement; if (f && /^(INPUT|TEXTAREA|SELECT)$/.test(f.tagName) && $app.contains(f)) return; }
     if (st.screen === 'rec' || st.screen === 'upload' || st.screen === 'meeting' || st.screen === 'meetings') return;   // mini mini screens draw themselves
     if (st.screen === 'team') goTeam();
     else if (st.screen === 'agent') goAgent(st.agentId, true);
@@ -722,10 +783,10 @@
             : result === 'no' ? 'Mark ' + esc(a.name) + ' as <b>not graduated</b>? Their 90 days closes and reminders stop. They will see "Your 90 Days Kick Start is closed".'
             : 'Undo the decision? ' + esc(a.name) + ' goes back to "in training" and reminders start again.';
           if (!(await confirmBox(result === 'yes' ? 'Graduated?' : result === 'no' ? 'Not graduated?' : 'Undo decision?', msg, result === 'yes' ? '🎓 Graduated' : result === 'no' ? 'Not graduated' : 'Undo', result !== 'yes'))) return;
-          try {
-            await api('graduate', {id: a.id, result: result, date: v('date'), note: v('note')});
-            close(); toast(result === 'yes' ? '🎓 ' + a.name + ' graduated!' : result === 'no' ? 'Marked not graduated' : 'Back to in training'); refresh();
-          } catch (e) { showErr(e); }
+          var q = {id: a.id, result: result, date: v('date'), note: v('note')};
+          close();
+          instant(function () { putAgent({id: a.id, grad: result, gradDate: result ? q.date : '', gradNote: result ? q.note : ''}); }, 'graduate', q,
+            result === 'yes' ? '🎓 ' + a.name + ' graduated!' : result === 'no' ? 'Marked not graduated' : 'Back to in training');
         }
         el.querySelector('#g-yes').onclick = function () { decide('yes'); };
         el.querySelector('#g-no').onclick = function () { decide('no'); };
@@ -897,13 +958,15 @@
   }
 
   /* ---------- item card ---------- */
+  var drafts = {};   // homework whose save failed: kept, so nothing has to be typed again
   function openItem(aid, iid) {
     var a = agentById(aid), it = item(iid); if (!a || !it) { toast(ERR.unknown_item, true); return; }
     var p = KS.progressMap(st.data.progress, aid)[iid] || {status: 'open', checks: [], note: '', comment: '', files: []};
+    var dr = drafts[aid + '|' + iid]; if (dr && p.status !== 'approved') p = Object.assign({}, p, {checks: dr.checks, note: dr.note == null ? p.note : dr.note}); else dr = null;   // typed before, but the save did not go through
     var t = today(), s = KS.itemState(a, it, p, t), leader = mgr(), locked = p.status === 'approved';
     var canEdit = !leader && !locked && it.kind !== 'award';
     var due = KS.dueDate(a, it);
-    var pending = [];   // files picked, not yet uploaded
+    var pending = dr ? dr.files.slice() : [];   // files picked, not yet uploaded
 
     var html = '<span class="k ' + it.kind + '" style="font:700 10px var(--font);letter-spacing:.07em;text-transform:uppercase;padding:2px 7px;border-radius:6px">' + KIND[it.kind] + '</span> ' +
       '<span class="note">' + esc(wkName(it.wk)) + ' · ' + (it.kind === 'award' ? 'aim by ' : 'due ') + fmt(due) + ' (day ' + it.due + ')</span>' +
@@ -934,22 +997,30 @@
           for (var i = 0; i < pick.files.length; i++) {
             try { pending.push(await readFile(pick.files[i])); } catch (e) { toast(e.message, true); }
           }
-          pick.value = '';
+          pick.value = ''; showPicked();
+        };
+        if (pending.length) showPicked();
+      }
+      function showPicked() {
           el.querySelector('#files').innerHTML = ((p.files || []).length ? fileList(p.files) : '') + pending.map(function (f) { return '<div class="file">⏳ <span>' + esc(f.name) + '</span><span class="note">' + Math.round(f.b64.length * 0.75 / 1024) + ' KB · not saved yet</span></div>'; }).join('');
           el.querySelectorAll('[data-file]').forEach(function (b) { b.onclick = function () { viewFile(b.dataset.file, b.dataset.url); }; });
-        };
       }
       function payload() {
         var checks = []; el.querySelectorAll('[data-c]').forEach(function (c) { checks[+c.dataset.c] = c.checked; });
         var n = el.querySelector('#note');
         return {itemId: it.id, checks: checks, note: n ? n.value : undefined, files: pending};
       }
-      async function work(op) {
-        try {
-          await api(op, payload());
-          pending = [];
-          close(); toast(op === 'submit' ? 'Submitted. Your leader will review it.' : 'Saved'); refresh();
-        } catch (e) { showErr(e); }
+      function work(op) {
+        var q = payload(), key = a.id + '|' + it.id, n = q.files.length;
+        if (op === 'submit' && !String(q.note || '').trim() && !(p.files || []).length && !n && !q.checks.some(Boolean)) { toast(ERR.empty_submission, true); return; }
+        if ((p.files || []).length + n > 10 || n > 5) { toast(ERR.too_many_files, true); return; }
+        var row = Object.assign({agentId: a.id, itemId: it.id, comment: '', reviewed: ''}, p, {checks: q.checks, note: q.note == null ? p.note : q.note, updated: new Date().toISOString(),
+          files: (p.files || []).concat(q.files.map(function (f) { return {id: '', url: '', name: f.name, mime: f.mime, at: new Date().toISOString()}; }))});
+        if (op === 'submit') row.status = 'submitted';
+        delete drafts[key]; close();
+        instant(function () { putProgress(row); }, op, q, n ? '⬆ Sending ' + n + ' file' + (n > 1 ? 's' : '') + '… keep the app open' : op === 'submit' ? 'Submitted. Your leader will review it.' : 'Saved',
+          {done: function (r) { putProgress(r.progress); if (n) toast(op === 'submit' ? '✅ Files sent and submitted' : '✅ Files saved'); },
+           fail: function () { drafts[key] = q; }});   // open the card again: everything typed and picked is still there
       }
       bind('#save', function () { work('save'); });
       bind('#submit', function () { work('submit'); });
@@ -963,10 +1034,14 @@
         if (!(await confirmBox('Reset this item?', 'It goes back to <b>Not started</b> for ' + esc(a.name) + '. Their notes and files are kept.', 'Reset item', true))) return;
         decide('reset', '');
       });
-      async function decide(decision, comment) {
-        try { await api('review', {agentId: a.id, itemId: it.id, decision: decision, comment: comment}); close();
-          toast(decision === 'approve' ? (it.kind === 'award' ? 'Marked achieved' : 'Approved') : decision === 'redo' ? 'Sent back to redo' : 'Reset'); refresh(); }
-        catch (e) { showErr(e); }
+      function decide(decision, comment) {
+        comment = String(comment || '').trim();
+        if (decision === 'redo' && !comment) { toast(ERR.comment_required, true); return; }
+        var row = Object.assign({agentId: a.id, itemId: it.id, files: []}, p, {status: decision === 'approve' ? 'approved' : decision === 'redo' ? 'redo' : 'open', reviewed: new Date().toISOString()});
+        if (comment || decision !== 'approve') row.comment = comment;
+        close();
+        instant(function () { putProgress(row); }, 'review', {agentId: a.id, itemId: it.id, decision: decision, comment: comment},
+          decision === 'approve' ? (it.kind === 'award' ? 'Marked achieved' : 'Approved') : decision === 'redo' ? 'Sent back to redo' : 'Reset', {done: function (r) { putProgress(r.progress); }});
       }
       function bind(sel, fn) { var b = el.querySelector(sel); if (b) b.onclick = fn; }
     });
@@ -1015,6 +1090,7 @@
   }
 
   async function viewFile(id, url) {
+    if (!id) { toast('This file is still being sent. Try again in a moment.'); return; }
     try {
       var f = await api('file', {id: id});
       f.name = String(f.name || '').replace(/^\w+ /, '');   // stored as "<item id> <file name>"
@@ -1064,7 +1140,9 @@
       var q = {wk: +sel.value}, bad = false;
       ['a', 'o', 'p', 'f', 'c', 'anp'].forEach(function (k) { var v = document.getElementById('act-' + k).value; if (v !== '' && (+v < 0 || isNaN(+v))) bad = true; q[k] = v === '' ? 0 : +v; });
       if (bad) { toast('Numbers only, no negatives.', true); return; }
-      try { await api('activity', q); toast('Week saved'); refresh(); } catch (e) { showErr(e); }
+      if (document.activeElement) document.activeElement.blur();
+      function put(r) { st.data.activity = (st.data.activity || []).filter(function (x) { return !(x.agentId === a.id && +x.wk === q.wk); }).concat([r]); }
+      instant(function () { put(Object.assign({agentId: a.id}, q)); }, 'activity', q, 'Week saved', {done: function (r) { put(r.activity); }});
     };
   }
 
@@ -1076,7 +1154,9 @@
     return out;
   }
 
-  function editAgent(id) {
+  async function editAgent(id) {
+    if (st.saved) await refresh(true);   // the copy kept on the phone has no sign-in codes
+    if (id && !agentById(id)) return;
     var a = id ? agentById(id) : null, appUrl = (st.data.settings && st.data.settings.appUrl) || location.href.split('?')[0].split('#')[0];
     var gm = isGM(), below = a ? downline(a.id) : {};
     var isOwner = gm && a && a.id === ownerIdC();
@@ -1112,7 +1192,7 @@
         var wa = el.querySelector('#e-wa'); if (wa) wa.href = 'https://wa.me/' + a.phone.replace(/\D/g, '') + '?text=' + encodeURIComponent(invite(a));
         if (el.querySelector('#e-newcode')) el.querySelector('#e-newcode').onclick = async function () {
           if (!(await confirmBox('Give ' + a.name + ' a new code?', 'The old code stops working straight away. You will need to send them the new one.', 'Make new code', true))) return;
-          try { await api('updateAgent', {id: a.id, newCode: true}); close(); await refresh(); editAgent(a.id); toast('New code made'); } catch (e) { showErr(e); }
+          try { var nc = await api('updateAgent', {id: a.id, newCode: true}); close(); saveSeq++; putAgent(nc.agent); editAgent(a.id); toast('New code made'); } catch (e) { showErr(e); }
         };
         var mo = el.querySelector('#e-makeowner'); if (mo) mo.onclick = function () { close(); ownerSheet(a, false); };
         var op = el.querySelector('#e-ownerpin'); if (op) op.onclick = function () { close(); ownerSheet(a, true); };
@@ -1124,18 +1204,19 @@
         var rp = el.querySelector('#e-resetpin');
         if (rp) rp.onclick = async function () {
           if (!(await confirmBox('Reset ' + a.name + '\'s PIN?', 'Their PIN stops working. They sign in once with their code (shown here, or send the invite again), then choose a new PIN from the ☰ menu.', 'Reset PIN', true))) return;
-          try { await api('updateAgent', {id: a.id, resetPin: true}); close(); await refresh(); editAgent(a.id); toast('PIN reset. Send them their code.'); } catch (e) { showErr(e); }
+          try { var np = await api('updateAgent', {id: a.id, resetPin: true}); close(); saveSeq++; putAgent(np.agent); editAgent(a.id); toast('PIN reset. Send them their code.'); } catch (e) { showErr(e); }
         };
         var eg = el.querySelector('#e-grad'); if (eg) eg.onclick = function () { close(); gradSheet(a.id); };
         if (el.querySelector('#e-arch')) el.querySelector('#e-arch').onclick = async function () {
           var on = !a.active;
           if (!(await confirmBox(on ? 'Reactivate ' + a.name + '?' : 'Archive ' + a.name + '?', on ? 'They can sign in again and get reminders.' : 'They can no longer sign in and get no reminders. All records and files are kept, and you can reactivate later.', on ? 'Reactivate' : 'Archive', !on))) return;
-          try { await api('updateAgent', {id: a.id, active: on}); close(); toast(on ? 'Reactivated' : 'Archived'); refresh(); } catch (e) { showErr(e); }
+          close(); instant(function () { putAgent({id: a.id, active: on}); }, 'updateAgent', {id: a.id, active: on}, on ? 'Reactivated' : 'Archived', {done: function (r) { putAgent(r.agent); }});
         };
         if (el.querySelector('#e-del')) el.querySelector('#e-del').onclick = async function () {
           var typed = await confirmBox('Delete ' + a.name + '?', 'This removes their progress, activity and homework records from the app, and moves their uploaded files to Google Drive trash (recoverable for 30 days). <b>Archive</b> is usually better.', 'Delete for good', true, a.name);
           if (!typed) return;
-          try { await api('deleteAgent', {id: a.id, confirmName: typed}); close(); toast('Deleted'); await refresh(); goTeam(); } catch (e) { showErr(e); }
+          close(); st.screen = 'team';
+          instant(function () { st.data.agents = agents().filter(function (x) { return x.id !== a.id; }); }, 'deleteAgent', {id: a.id, confirmName: typed}, 'Deleted', {refresh: true});
         };
       }
       el.querySelector('#e-save').onclick = async function () {
@@ -1145,9 +1226,9 @@
         if (q.kind !== 'introducer' && !q.start && !(await confirmBox('No start date?', 'Without a start date the app cannot set due dates or send reminders for this agent. You can add it later.', 'Save without date'))) return;
         if (a && a.start && q.start !== a.start && !(await confirmBox('Change start date?', 'All due dates for ' + esc(a.name) + ' move from day 1 = <b>' + fmt(a.start) + '</b> to <b>' + fmt(q.start) + '</b>. Use this if training was delayed.', 'Change dates'))) return;
         try {
-          if (a) { await api('updateAgent', Object.assign({id: a.id}, q)); close(); toast('Saved'); refresh(); }
+          if (a) { close(); instant(function () { var x = Object.assign({id: a.id}, q); if (!gm) delete x.introducer; putAgent(x); }, 'updateAgent', Object.assign({id: a.id}, q), 'Saved', {done: function (r) { putAgent(r.agent); }}); }
           else {
-            var r = await api('addAgent', q); close(); await refresh();
+            var r = await api('addAgent', q); close(); saveSeq++; putAgent(r.agent); rerender(); refresh();
             sheet('<h3>' + esc(r.agent.name) + ' is added</h3><p>Send them this sign-in code. You can see it again any time under Edit agent.</p><div class="codebox">' + esc(r.agent.code) + '</div>' +
               '<div class="btn-row"><button class="btn gold" id="cp">Copy invite message</button>' + (r.agent.phone ? '<a class="btn ghost" target="_blank" rel="noopener" href="https://wa.me/' + esc(r.agent.phone.replace(/\D/g, '')) + '?text=' + encodeURIComponent(invite(r.agent)) + '">WhatsApp invite</a>' : '') + '</div>',
               function (el2) { el2.querySelector('#cp').onclick = function () { copy(invite(r.agent)); }; });
@@ -1181,7 +1262,8 @@
       });
   }
 
-  function settings() {
+  async function settings() {
+    if (st.saved) await refresh(true);   // the copy kept on the phone has no team code
     var s = st.data.settings || {};
     sheet('<h3>Settings</h3>' +
       '<label class="f">Your name (shown to agents)</label><input type="text" id="s-name" value="' + esc(s.leaderName || '') + '">' +
@@ -1196,13 +1278,16 @@
       el.querySelector('#s-save').onclick = async function () {
         var on = el.querySelector('#s-alerts').checked ? 'on' : 'off';
         if (on === 'on' && s.emailAlerts !== 'on' && !(await confirmBox('Turn on daily emails?', 'Every morning at 8am the app will email you and each agent who has something due. You can preview them any time under Email reminders.', 'Turn on'))) return;
-        try { await api('settings', {leaderName: el.querySelector('#s-name').value, leaderEmail: el.querySelector('#s-email').value, appUrl: el.querySelector('#s-url').value, teamCode: el.querySelector('#s-team').value.trim(), words: el.querySelector('#s-words').value, emailAlerts: on}); close(); toast('Settings saved'); refresh(); }
-        catch (e) { showErr(e); }
+        var q = {leaderName: el.querySelector('#s-name').value, leaderEmail: el.querySelector('#s-email').value.trim(), appUrl: el.querySelector('#s-url').value, teamCode: el.querySelector('#s-team').value.trim(), words: el.querySelector('#s-words').value, emailAlerts: on};
+        if (q.leaderEmail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(q.leaderEmail)) { toast(ERR.bad_email, true); return; }
+        if (q.teamCode && (q.teamCode.length < 6 || /\s/.test(q.teamCode))) { toast(ERR.team_code_short, true); return; }
+        close(); instant(function () { st.data.settings = Object.assign({}, st.data.settings, q); }, 'settings', q, 'Settings saved', {done: function (r) { st.data.settings = r.settings; }});
       };
     });
   }
 
   function goHistory() {
+    if (st.screen !== 'history') refresh();
     st.screen = 'history';
     var names = {}; agents().forEach(function (a) { names[a.id] = a.name; });
     var log = st.data.log || [];
@@ -1239,7 +1324,9 @@
         el.querySelectorAll('[data-edit]').forEach(function (b) { b.onclick = function () { close(); editCard(b.dataset.edit, {back: true}); }; });
         el.querySelectorAll('[data-restore]').forEach(function (b) {
           b.onclick = async function () {
-            try { await api('restoreItem', {id: b.dataset.restore}); close(); toast('Card restored'); await refresh(); syllabusEditor(); } catch (e) { showErr(e); }
+            var id = b.dataset.restore; close();
+            instant(function () { var x = (st.data.removedItems || []).filter(function (i) { return i.id === id; })[0]; st.data.removedItems = st.data.removedItems.filter(function (i) { return i.id !== id; }); if (x) st.data.syllabus.push(x); }, 'restoreItem', {id: id}, 'Card restored', {refresh: true});
+            syllabusEditor();
           };
         });
       });
@@ -1274,13 +1361,17 @@
     sheet(html, function (el, close) {
       var v = function (k) { return el.querySelector('#c-' + k).value; };
       el.querySelector('#c-wk').onchange = function () { el.querySelector('#c-due').placeholder = 'Leave empty for the week\'s usual day (' + defaultDue(+v('wk')) + ')'; };
-      function after(msg) { closeAllSheets(); toast(msg); refresh().then(function () { if (opts.back) syllabusEditor(); }); }
+      function go(change, op, body, msg) { closeAllSheets(); instant(change, op, body, msg, {refresh: true}); if (opts.back) syllabusEditor(); }
+      function shift(dir) {   // swap with the neighbour in the same week
+        var l = st.data.syllabus, wkl = l.filter(function (x) { return x.wk === it.wk; }), o = wkl[wkl.map(function (x) { return x.id; }).indexOf(it.id) + dir]; if (!o) return;
+        var i = l.findIndex(function (x) { return x.id === it.id; }), j = l.indexOf(o); var t = l[i]; l[i] = l[j]; l[j] = t;
+      }
       function bind(sel, fn) { var b = el.querySelector(sel); if (b) b.onclick = fn; }
-      bind('#c-up', async function () { try { await api('moveItem', {id: it.id, dir: -1}); after('Moved up'); } catch (e) { showErr(e); } });
-      bind('#c-down', async function () { try { await api('moveItem', {id: it.id, dir: 1}); after('Moved down'); } catch (e) { showErr(e); } });
+      bind('#c-up', function () { go(function () { shift(-1); }, 'moveItem', {id: it.id, dir: -1}, 'Moved up'); });
+      bind('#c-down', function () { go(function () { shift(1); }, 'moveItem', {id: it.id, dir: 1}, 'Moved down'); });
       bind('#c-remove', async function () {
         if (!(await confirmBox('Remove "' + it.title + '"?', 'It disappears from ' + (it.agentId ? 'that agent\'s board' : 'every agent\'s board') + '. Any notes, files and approvals already saved on it are kept, and you can restore it from Edit syllabus.', 'Remove card', true))) return;
-        try { await api('removeItem', {id: it.id}); after('Card removed'); } catch (e) { showErr(e); }
+        go(function () { st.data.syllabus = st.data.syllabus.filter(function (x) { return x.id !== it.id; }); st.data.removedItems = (st.data.removedItems || []).concat([it]); }, 'removeItem', {id: it.id}, 'Card removed');
       });
       bind('#c-save', async function () {
         var title = v('title').trim(), due = v('due').trim(), links = [], bad = '';
@@ -1299,16 +1390,25 @@
           var dueNote = (+due || defaultDue(q.wk)) !== it.due || q.wk !== it.wk ? ' Its due date moves for everyone.' : '';
           if (!(await confirmBox('Save changes to this card?', 'This updates the card on the board of all ' + who + '.' + dueNote + ' Work already saved on it is kept.', 'Save for everyone'))) return;
         }
-        try { await api('saveItem', {item: q}); after(it ? 'Card saved' : 'Card added'); } catch (e) { showErr(e); }
+        if (!it) { try { await api('saveItem', {item: q}); closeAllSheets(); toast('Card added'); saveSeq++; await refresh(); if (opts.back) syllabusEditor(); } catch (e) { showErr(e); } return; }   // a new card needs its number from the server
+        go(function () { st.data.syllabus = st.data.syllabus.map(function (x) { return x.id === it.id ? Object.assign({}, x, q, {due: due ? +due : defaultDue(q.wk), links: q.links.length ? q.links : undefined, checks: q.checks.length ? q.checks : undefined, edited: true}) : x; }); }, 'saveItem', {item: q}, 'Card saved');
       });
     });
   }
 
   /* ---------- start ---------- */
   function home() { if (isGM() || st.view === 'team') goTeam(); else goAgent(st.me.id); }
-  window.APP = {api: api, sheet: sheet, confirmBox: confirmBox, toast: toast, esc: esc, fmtTime: fmtTime, topBar: topBar, showErr: showErr, isGM: isGM, home: function () { motion('back', home); }, ERR: ERR, st: st};
+  window.APP = {api: api, sheet: sheet, confirmBox: confirmBox, toast: toast, esc: esc, fmtTime: fmtTime, topBar: topBar, showErr: showErr, saving: saving, isGM: isGM, home: function () { motion('back', home); }, ERR: ERR, st: st};
   MINI.init(window.APP);
   var saved = ls('ks_code');
-  if (saved) signIn(saved, ls('ks_demo') === '1'); else renderLogin();
-  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(function () {});
+  if (saved) signIn(saved, ls('ks_demo') === '1', true); else renderLogin();
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    // a new version arrived while the app was just opening: switch to it at once, unless something is open or being done
+    var had = !!navigator.serviceWorker.controller, opened = Date.now();
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      if (had && Date.now() - opened < 15000 && !MINI.busy() && !pendingSaves && !document.querySelector('.scrim') && (st.screen === 'team' || st.screen === 'agent')) location.reload();
+      had = true;
+    });
+    navigator.serviceWorker.register('sw.js').catch(function () {});
+  }
 })();

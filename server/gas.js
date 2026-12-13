@@ -23,17 +23,19 @@ function doPost(e) {
 
 var GAS = (function () {
   var P = PropertiesService.getScriptProperties();
-  var cache = {};
+  var cache = {}, gaps = {}, theBook = null, tabs = {};   // one request opens the Sheet, and each tab, only once
 
   function book() {
+    if (theBook) return theBook;
     var id = P.getProperty('SHEET_ID');
-    if (id) { try { return SpreadsheetApp.openById(id); } catch (e) {} }
-    var b = SpreadsheetApp.create('90Days Kick Start Data');
-    P.setProperty('SHEET_ID', b.getId());
-    return b;
+    if (id) { try { return theBook = SpreadsheetApp.openById(id); } catch (e) {} }
+    theBook = SpreadsheetApp.create('90Days Kick Start Data');
+    P.setProperty('SHEET_ID', theBook.getId());
+    return theBook;
   }
 
   function tab(name) {
+    if (tabs[name]) return tabs[name];
     var b = book(), s = b.getSheetByName(name), cols = CORE.TABLES[name];
     if (!s) {
       s = b.insertSheet(name);
@@ -47,7 +49,7 @@ var GAS = (function () {
       s.getRange(1, 1, 1, cols.length).setValues([cols]).setFontWeight('bold');
       s.getRange(1, 1, s.getMaxRows(), cols.length).setNumberFormat('@');
     }
-    return s;
+    return tabs[name] = s;
   }
 
   function cell(v, col) {
@@ -61,23 +63,48 @@ var GAS = (function () {
   function load(name) {
     if (cache[name]) return JSON.parse(JSON.stringify(cache[name]));
     var cols = CORE.TABLES[name], s = tab(name), n = s.getLastRow() - 1, rows = [];
+    gaps[name] = false;
     if (n > 0) s.getRange(2, 1, n, cols.length).getValues().forEach(function (r) {
-      if (r.every(function (v) { return v === '' || v === null; })) return;   // skip blank rows
+      if (r.every(function (v) { return v === '' || v === null; })) { gaps[name] = true; return; }   // skip blank rows
       var o = {}; cols.forEach(function (c, i) { o[c] = cell(r[i], c); }); rows.push(o);
     });
     cache[name] = rows;
     return JSON.parse(JSON.stringify(rows));
   }
 
+  function toVals(cols, rows) { return rows.map(function (o) { return cols.map(function (c) { var v = o[c]; return CORE.JSON_COLS[c] ? JSON.stringify(v || []) : (v === undefined || v === null ? '' : String(v)); }); }); }
+  /* Writes only the rows that changed since this table was read (one tick saved = one row written, not the whole tab).
+     When rows were removed, when the tab has blank rows in between, or when it was not read in this request, everything is written. */
   function save(name, rows) {
-    var cols = CORE.TABLES[name], s = tab(name), old = s.getLastRow() - 1;
-    var vals = rows.map(function (o) { return cols.map(function (c) { var v = o[c]; return CORE.JSON_COLS[c] ? JSON.stringify(v || []) : (v === undefined || v === null ? '' : String(v)); }); });
-    if (vals.length) s.getRange(2, 1, vals.length, cols.length).setNumberFormat('@').setValues(vals);
-    if (old > vals.length) s.getRange(vals.length + 2, 1, old - vals.length, cols.length).clearContent();
+    var cols = CORE.TABLES[name], s = tab(name), vals = toVals(cols, rows), before = cache[name], runs = null, i;
+    if (before && !gaps[name] && vals.length >= before.length) {
+      var was = toVals(cols, before), from = -1; runs = [];
+      for (i = 0; i <= vals.length; i++) {
+        var changed = i < vals.length && !(i < was.length && was[i].every(function (v, k) { return v === vals[i][k]; }));
+        if (changed && from < 0) from = i;
+        if (!changed && from >= 0) { runs.push([from, i]); from = -1; }
+      }
+      if (runs.length > 8) runs = null;   // many scattered rows: one big write is quicker
+    }
+    if (!before || vals.length > before.length) { var more = vals.length + 1 - s.getMaxRows(); if (more > 0) s.insertRowsAfter(s.getMaxRows(), more + 200); }
+    if (runs) runs.forEach(function (r) { s.getRange(r[0] + 2, 1, r[1] - r[0], cols.length).setNumberFormat('@').setValues(vals.slice(r[0], r[1])); });
+    else {
+      var old = s.getLastRow() - 1;
+      if (vals.length) s.getRange(2, 1, vals.length, cols.length).setNumberFormat('@').setValues(vals);
+      if (old > vals.length) s.getRange(vals.length + 2, 1, old - vals.length, cols.length).clearContent();
+      gaps[name] = false;
+    }
     cache[name] = JSON.parse(JSON.stringify(rows));
   }
 
+  // The folder's id is remembered for 6 hours: looking a folder up by name in Drive is slow, and a meeting saves many parts.
   function folder(agent) {
+    var c = CacheService.getScriptCache(), key = 'folder ' + agent.id, id = c.get(key), f = null;
+    if (id) { try { f = DriveApp.getFolderById(id); if (f.isTrashed()) f = null; } catch (e) { f = null; } }
+    if (!f) { f = findFolder(agent); c.put(key, f.getId(), 21600); }
+    return f;
+  }
+  function findFolder(agent) {
     var rootId = P.getProperty('FOLDER_ID'), root;
     try { root = rootId && DriveApp.getFolderById(rootId); } catch (e) {}
     if (!root) { root = DriveApp.createFolder('90Days Kick Start Homework'); P.setProperty('FOLDER_ID', root.getId()); }
@@ -85,9 +112,41 @@ var GAS = (function () {
     return it.hasNext() ? it.next() : root.createFolder(name);
   }
 
+  /* ---------- mini mini: OpenAI speech to text (Mandarin + English + Malay) and the summary. The key stays in Script properties. ---------- */
+  function aiKey() { var key = P.getProperty('OPENAI_API_KEY'); if (!key) { var e = new Error('ai_no_key'); e.appCode = 'ai_no_key'; throw e; } return key; }
+  function answer(r, what) {
+    var j = {}; try { j = JSON.parse(r.getContentText()); } catch (e) {}
+    if (r.getResponseCode() !== 200) throw new Error(what + ' ' + r.getResponseCode() + ': ' + ((j.error && j.error.message) || '').slice(0, 150));
+    return j;
+  }
+  function speechAsk(o, key) {   // o.bytes: the audio
+    var b = 'mm' + Utilities.getUuid().replace(/-/g, ''), NL = '\r\n', head = '';
+    function field(k, v) { head += '--' + b + NL + 'Content-Disposition: form-data; name="' + k + '"' + NL + NL + v + NL; }
+    field('model', P.getProperty('TRANSCRIBE_MODEL') || 'gpt-transcribe');
+    ['zh', 'en', 'ms'].forEach(function (l) { field('languages[]', l); });
+    (o.keywords || []).forEach(function (k) { field('keywords[]', k); });
+    if (o.prompt) field('prompt', o.prompt);
+    head += '--' + b + NL + 'Content-Disposition: form-data; name="file"; filename="' + o.name + '"' + NL + 'Content-Type: ' + o.mime + NL + NL;
+    return {url: 'https://api.openai.com/v1/audio/transcriptions', method: 'post', contentType: 'multipart/form-data; boundary=' + b, headers: {Authorization: 'Bearer ' + key}, muteHttpExceptions: true,
+      payload: Utilities.newBlob(head).getBytes().concat(o.bytes, Utilities.newBlob(NL + '--' + b + '--' + NL).getBytes())};
+  }
+  function chatAsk(o, key) {
+    return {url: 'https://api.openai.com/v1/chat/completions', method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: {Authorization: 'Bearer ' + key},
+      payload: JSON.stringify({model: P.getProperty('SUMMARY_MODEL') || 'gpt-6.2-sol', response_format: {type: 'json_object'},
+        messages: [{role: 'system', content: o.system}, {role: 'user', content: o.user}]})};
+  }
+  function chatMany(list) {
+    var key = aiKey();
+    return UrlFetchApp.fetchAll(list.map(function (o) { return chatAsk(o, key); })).map(function (r) { return JSON.parse(answer(r, 'summary').choices[0].message.content); });
+  }
+
   return {
     load: load, save: save,
-    withLock: function (fn) { var l = LockService.getScriptLock(); l.waitLock(20000); try { cache = {}; return fn(); } finally { l.releaseLock(); } },
+    withLock: function (fn) {
+      var l = LockService.getScriptLock(); l.waitLock(20000);
+      try { cache = {}; return fn(); }
+      finally { try { SpreadsheetApp.flush(); } finally { l.releaseLock(); } }   // everything is really in the Sheet before the next save may start
+    },
     prop: function (k) { return P.getProperty(k) || ''; },
     fails: function (add) {
       var c = CacheService.getScriptCache(), n = +(c.get('fails') || 0);
@@ -129,35 +188,23 @@ var GAS = (function () {
     },
     trashFile: function (id) { DriveApp.getFileById(id).setTrashed(true); },   // Drive keeps trash for 30 days
     mail: function (to, subject, body) { MailApp.sendEmail({to: to, subject: subject, body: body, name: 'REDEFINE Meeting App'}); },
-    // mini mini: OpenAI speech to text (Mandarin + English + Malay) and the summary. The key stays in Script properties.
-    transcribe: function (o) {
-      var key = P.getProperty('OPENAI_API_KEY'); if (!key) { var e = new Error('ai_no_key'); e.appCode = 'ai_no_key'; throw e; }
-      var b = 'mm' + Utilities.getUuid().replace(/-/g, ''), bytes = [];
-      function add(x) { bytes = bytes.concat(typeof x === 'string' ? Utilities.newBlob(x).getBytes() : x); }
-      var NL = '\r\n';
-      function field(k, v) { add('--' + b + NL + 'Content-Disposition: form-data; name="' + k + '"' + NL + NL + v + NL); }
-      field('model', P.getProperty('TRANSCRIBE_MODEL') || 'gpt-transcribe');
-      ['zh', 'en', 'ms'].forEach(function (l) { field('languages[]', l); });
-      (o.keywords || []).forEach(function (k) { field('keywords[]', k); });
-      if (o.prompt) field('prompt', o.prompt);
-      add('--' + b + NL + 'Content-Disposition: form-data; name="file"; filename="' + o.name + '"' + NL + 'Content-Type: ' + o.mime + NL + NL);
-      add(Utilities.base64Decode(o.b64)); add(NL + '--' + b + '--' + NL);
-      var r = UrlFetchApp.fetch('https://api.openai.com/v1/audio/transcriptions', {method: 'post', contentType: 'multipart/form-data; boundary=' + b,
-        payload: bytes, headers: {Authorization: 'Bearer ' + key}, muteHttpExceptions: true});
-      var j = {}; try { j = JSON.parse(r.getContentText()); } catch (e2) {}
-      if (r.getResponseCode() !== 200) throw new Error('transcribe ' + r.getResponseCode() + ': ' + ((j.error && j.error.message) || '').slice(0, 150));
-      return {text: j.text || '', languages: (j.languages || []).map(function (x) { return x.code; }).join(',')};
+    // Several audio parts at the same time, straight from Drive. One part that fails does not stop the others.
+    transcribeMany: function (list) {
+      var key = aiKey(), out = [], asks = [], at = [];
+      list.forEach(function (o, i) {
+        try {
+          var bytes = DriveApp.getFileById(o.fileId).getBlob().getBytes();
+          if (bytes.length > 9 * 1024 * 1024) throw new Error('audio part too big');
+          asks.push(speechAsk({bytes: bytes, mime: o.mime, name: o.name, keywords: o.keywords, prompt: o.prompt}, key)); at.push(i);
+        } catch (e) { out[i] = {err: String(e && e.message || e)}; }
+      });
+      if (asks.length) UrlFetchApp.fetchAll(asks).forEach(function (r, k) {
+        try { out[at[k]] = {text: answer(r, 'transcribe').text || ''}; } catch (e) { out[at[k]] = {err: String(e && e.message || e)}; }
+      });
+      return out;
     },
-    chat: function (o) {
-      var key = P.getProperty('OPENAI_API_KEY'); if (!key) { var e = new Error('ai_no_key'); e.appCode = 'ai_no_key'; throw e; }
-      var r = UrlFetchApp.fetch('https://api.openai.com/v1/chat/completions', {method: 'post', contentType: 'application/json', muteHttpExceptions: true,
-        headers: {Authorization: 'Bearer ' + key},
-        payload: JSON.stringify({model: P.getProperty('SUMMARY_MODEL') || 'gpt-6.2-sol', response_format: {type: 'json_object'},
-          messages: [{role: 'system', content: o.system}, {role: 'user', content: o.user}]})});
-      var j = {}; try { j = JSON.parse(r.getContentText()); } catch (e2) {}
-      if (r.getResponseCode() !== 200) throw new Error('summary ' + r.getResponseCode() + ': ' + ((j.error && j.error.message) || '').slice(0, 150));
-      return JSON.parse(j.choices[0].message.content);
-    }
+    chatMany: chatMany,
+    chat: function (o) { return chatMany([o])[0]; }
   };
 })();
 
